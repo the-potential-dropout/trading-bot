@@ -11,12 +11,13 @@ simulated ledger.
 
 ## What it does
 
-- Finds the moomoo window and docks a panel on it; the panel follows the window and hides when moomoo is minimised.
+- Docks a panel on the moomoo window, follows it, and hides when moomoo is minimised.
 - Watches AAPL, MSFT, the S&P 500 and Kweichow Moutai (600519.SS) by default. Edit `config.json` to change the list.
-- Per symbol: price, day change, sparkline, RSI(14), VWAP position, 5-minute momentum, and a Bullish / Mixed / Bearish read.
-- Alerts (beep and flash): price levels you set, 5-minute moves, RSI overbought/oversold, VWAP crosses, 1-minute spikes, large day moves.
-- **Dry-run click:** pick a spot in moomoo and the panel shows where it *would* click. It sends no mouse or keyboard input.
-- **Paper trading:** `--paper` runs a demo rule against live quotes on a simulated ledger. No orders are sent anywhere.
+- **Profiles:** each person keeps their own language and their own strategy per market (US, China).
+- **English and 简体中文**, switchable from the panel.
+- Alerts: price levels you set, 5-minute moves, RSI extremes, VWAP crosses, 1-minute spikes, large day moves.
+- **Dry-run click:** shows where it *would* click in moomoo. It sends no mouse or keyboard input.
+- **Paper trading:** runs the selected strategies on live quotes with a simulated ledger. No orders are sent anywhere.
 
 ## Run it
 
@@ -24,16 +25,48 @@ Needs Windows and Python 3.10+. No packages to install.
 
 ```
 python overlay.py              # the overlay
-python overlay.py --selftest   # print quotes and analysis, replay the alert rules
+python overlay.py --selftest   # print quotes, their age, and analysis
+python overlay.py --latency    # time every stage of the delay
 python overlay.py --paper 60   # paper-trade for 60 minutes, then print P&L
+python backtest.py             # daily strategies against buy and hold, after costs
+python research.py             # the search for an edge, including what failed
 ```
+
+## Strategies
+
+| Menu entry | Rule |
+|---|---|
+| 1. Sheng's trading strat | Hold only above the 200-day average, size down when volatile, go to full size on sharp dips |
+| 2. Dad's trading strat | Blank. Never trades until rules are added in `strategies.py` |
+| 3. Breakout | Buy a 55-day high, sell a 20-day low |
+| 4. Dip buyer | Buy 2-day dips in an uptrend, sell the rebound |
+| 5. VWAP trend | Intraday; follows price against VWAP |
+
+**Costs are part of the strategy** (`costs.py`): buys fill at the ask, sells at the bid, and every order pays commission,
+platform fee and sell-side taxes, including per-order minimums. A buy is skipped when its round-trip cost is more than 10%
+of the stock's normal move. Sells that cut risk are never blocked.
+
+### Do they beat the market? Not on this evidence
+
+Average over 16 stocks from 2017 onward, years not used for design, after costs:
+
+| | Yearly return | Sharpe | Worst drop |
+|---|---|---|---|
+| Buy and hold | 10.3% | 0.51 | -56% |
+| 1. Sheng's trading strat | 6.9% | 0.46 | -37% |
+| 3. Breakout | 3.4% | 0.30 | -43% |
+| 4. Dip buyer | 1.2% | 0.18 | -24% |
+
+Strategy 1 had smaller drops but earned less. `research.py` then tried 30 variants of documented effects on 10 ETFs. The
+best before 2017 (Sharpe 0.95) fell to 0.30 afterwards, against 0.72 for holding SPY. No repeatable edge was found.
 
 ## Limits
 
-- Quotes come from Yahoo Finance's public chart endpoint, not from moomoo. They can be delayed, wrong or unavailable.
-- Paper fills happen at the last quoted price with no fees, spread, slippage or liquidity limits, so results flatter real trading.
-- The trading rule is a demo, not a tested strategy.
-- The VWAP-cross alert is noisy on quiet days.
+- US quotes come from Yahoo; Shanghai and Shenzhen quotes come from whichever of Sina and Tencent answers first. None come
+  from moomoo. They can be delayed, wrong or unavailable.
+- Paper trading assumes the full order fills at the best bid or ask. Real orders can fill worse or not at all.
+- US fees follow moomoo Canada's schedule as checked on 2026-12-29. The China broker commission is an assumption. Override
+  either under `"fees"` in `config.json`.
 
 ## Disclaimers
 
@@ -42,9 +75,9 @@ python overlay.py --paper 60   # paper-trade for 60 minutes, then print P&L
 - **Risk of loss.** Trading can lose money, including all of it. You alone are responsible for your decisions and for any use of this software.
 - **Simulated results.** Paper-trading results are hypothetical and do not predict real results. Past performance does not indicate future results.
 - **No warranty.** The software is provided "as is", without warranty of any kind, and may contain bugs. The author is not liable for any loss or damage.
-- **Not affiliated.** This project is not affiliated with, endorsed by or supported by moomoo, Futu, Yahoo or any exchange. Their names and marks belong to their owners.
+- **Not affiliated.** This project is not affiliated with, endorsed by or supported by moomoo, Futu, Yahoo, Sina, Tencent or any exchange. Their names and marks belong to their owners.
 - **Your responsibility to comply.** Check your broker's terms and the laws where you live before automating anything around a trading app.
-- **No data collected.** The author collects nothing. The program requests quotes from Yahoo Finance, which can see your IP address and the symbols you watch.
+- **No data collected.** The author collects nothing. The program requests quotes from Yahoo, Sina and Tencent, which can see your IP address and the symbols you watch.
 
 ## License
 

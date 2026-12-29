@@ -1,155 +1,38 @@
 """moomoo overlay: an always-on-top panel that rides on the moomoo desktop window.
 
-  python overlay.py             run the overlay
-  python overlay.py --selftest  fetch quotes, print analysis, replay the alert rules (no UI)
-  python overlay.py --paper 60  paper-trade the watchlist for 60 minutes (simulated ledger, no orders sent)
+  python overlay.py              run the overlay
+  python overlay.py --selftest   print quotes, their age, and analysis (no UI)
+  python overlay.py --latency    measure every stage of the delay for 30 seconds
+  python overlay.py --paper 60   paper-trade for 60 minutes with the selected strategies (simulated ledger)
 
-Quotes come from Yahoo Finance's public chart endpoint (1-minute bars).
 The "click" is a DRY RUN: it shows where it would click in moomoo and sends no input.
 """
+import collections
 import ctypes
 import ctypes.wintypes as wt
 import json
-import math
 import os
-import queue
+import socket
+import statistics
+import subprocess
 import sys
 import threading
 import time
-import urllib.parse
-import urllib.request
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(HERE, "config.json")
-PAPER_STATE = os.path.join(HERE, "paper_state.json")
-PAPER_TRADES = os.path.join(HERE, "paper_trades.csv")
+from analysis import analyze, evaluate_alerts
+from feed import CN_SOURCES, YAHOO, Feed, Http, is_cn, yahoo_chart
+from i18n import tr
+from paper import CONFIG_PATH, HERE, PAPER_STATE, load_config, run_paper
+from strategies import STRATEGIES, market_of
+
 TARGET_EXE = "moomoo.exe"
 
 
-def load_config():
-    with open(CONFIG_PATH, encoding="utf-8") as f:
-        return json.load(f)
-
-
 def save_config(cfg):
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2, ensure_ascii=False)
-
-
-# ---------------------------------------------------------------- quotes
-
-def fetch_quote(symbol):
-    """Return today's 1-minute bars and metadata for one symbol."""
-    url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
-           + urllib.parse.quote(symbol) + "?interval=1m&range=1d")
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=10) as r:
-        res = json.load(r)["chart"]["result"][0]
-    meta = res["meta"]
-    q = res["indicators"]["quote"][0]
-    bars = [(t, c, v or 0)
-            for t, c, v in zip(res.get("timestamp") or [], q.get("close") or [], q.get("volume") or [])
-            if c is not None]
-    period = (meta.get("currentTradingPeriod") or {}).get("regular") or {}
-    now = time.time()
-    return {
-        "symbol": symbol,
-        "price": meta.get("regularMarketPrice"),
-        "prev_close": meta.get("chartPreviousClose") or meta.get("previousClose"),
-        "currency": meta.get("currency", ""),
-        "open_now": bool(period) and period.get("start", 0) <= now < period.get("end", 0),
-        "bars": bars,
-    }
-
-
-# -------------------------------------------------------------- analysis
-
-def _rsi(closes, n=14):
-    if len(closes) <= n:
-        return None
-    gains = losses = 0.0
-    for i in range(1, n + 1):
-        d = closes[i] - closes[i - 1]
-        gains += max(d, 0)
-        losses += max(-d, 0)
-    ag, al = gains / n, losses / n
-    for i in range(n + 1, len(closes)):
-        d = closes[i] - closes[i - 1]
-        ag = (ag * (n - 1) + max(d, 0)) / n
-        al = (al * (n - 1) + max(-d, 0)) / n
-    if al == 0:
-        return 100.0
-    return 100 - 100 / (1 + ag / al)
-
-
-def analyze(price, prev_close, bars):
-    """Intraday stats from 1-minute bars. Any field may be None when there is too little data."""
-    closes = [b[1] for b in bars]
-    s = {"price": price, "bars": len(bars), "day_pct": None, "sma20": None, "rsi": None,
-         "vwap": None, "mom5": None, "z": None, "signal": "n/a"}
-    if price is None:
-        return s
-    if prev_close:
-        s["day_pct"] = (price / prev_close - 1) * 100
-    if len(closes) >= 20:
-        s["sma20"] = sum(closes[-20:]) / 20
-    s["rsi"] = _rsi(closes)
-    vol = sum(b[2] for b in bars)
-    if vol > 0:
-        s["vwap"] = sum(b[1] * b[2] for b in bars) / vol
-    if len(closes) >= 6:
-        s["mom5"] = (closes[-1] / closes[-6] - 1) * 100
-    rets = [closes[i] / closes[i - 1] - 1 for i in range(1, len(closes))][-61:]
-    if len(rets) >= 21:
-        base = rets[:-1]
-        mean = sum(base) / len(base)
-        sd = math.sqrt(sum((r - mean) ** 2 for r in base) / len(base))
-        if sd > 0:
-            s["z"] = (rets[-1] - mean) / sd
-    votes = [price > s[k] for k in ("vwap", "sma20") if s[k] is not None]
-    if s["rsi"] is not None:
-        votes.append(s["rsi"] > 50)
-    if votes:
-        up = sum(votes)
-        s["signal"] = "Bullish" if up == len(votes) else "Bearish" if up == 0 else "Mixed"
-    return s
-
-
-def evaluate_alerts(item, prev, cur, rules):
-    """Edge-triggered rules: fire when a condition becomes true between prev and cur."""
-    out = []
-    if prev is None or cur["price"] is None or prev["price"] is None:
-        return out
-    name, p0, p1 = item["symbol"], prev["price"], cur["price"]
-
-    def crossed_up(a0, a1, level):
-        return a0 is not None and a1 is not None and level is not None and a0 < level <= a1
-
-    def crossed_down(a0, a1, level):
-        return a0 is not None and a1 is not None and level is not None and a0 > level >= a1
-
-    if crossed_up(p0, p1, item.get("above")):
-        out.append(("price_above", f"{name} crossed above {item['above']}"))
-    if crossed_down(p0, p1, item.get("below")):
-        out.append(("price_below", f"{name} crossed below {item['below']}"))
-    m0, m1, lim = prev["mom5"], cur["mom5"], rules["move_5m_pct"]
-    if m1 is not None and abs(m1) >= lim and (m0 is None or abs(m0) < lim):
-        out.append(("move_5m", f"{name} moved {m1:+.2f}% in 5 min"))
-    if crossed_up(prev["rsi"], cur["rsi"], rules["rsi_overbought"]):
-        out.append(("rsi_high", f"{name} RSI overbought ({cur['rsi']:.0f})"))
-    if crossed_down(prev["rsi"], cur["rsi"], rules["rsi_oversold"]):
-        out.append(("rsi_low", f"{name} RSI oversold ({cur['rsi']:.0f})"))
-    if prev["vwap"] and cur["vwap"]:
-        if p0 < prev["vwap"] and p1 >= cur["vwap"]:
-            out.append(("vwap_up", f"{name} crossed above VWAP"))
-        elif p0 > prev["vwap"] and p1 <= cur["vwap"]:
-            out.append(("vwap_down", f"{name} crossed below VWAP"))
-    if cur["z"] is not None and abs(cur["z"]) >= rules["spike_zscore"] and cur["bars"] != prev["bars"]:
-        out.append(("spike", f"{name} 1-min spike ({cur['z']:+.1f} sigma)"))
-    d0, d1, dl = prev["day_pct"], cur["day_pct"], rules["day_move_pct"]
-    if d1 is not None and d0 is not None and abs(d1) >= dl > abs(d0):
-        out.append(("day_move", f"{name} is {d1:+.2f}% on the day"))
-    return out
+    os.replace(tmp, CONFIG_PATH)
 
 
 # ------------------------------------------------------- window tracking
@@ -204,7 +87,11 @@ def find_moomoo():
 BG, FG, DIM, UP, DOWN, AMBER = "#14171c", "#e8eaed", "#8b929c", "#2ecc71", "#ff5a5f", "#f5a623"
 
 
-def run_overlay():
+def run_overlay(measure=0, script=None):
+    """Run the panel. With measure=N, run N seconds and return the quote-received-to-painted times in ms.
+
+    script(root, ui, actions) lets a test drive the panel.
+    """
     import tkinter as tk
     import winsound
 
@@ -212,70 +99,48 @@ def run_overlay():
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
         pass
+    ctypes.windll.winmm.timeBeginPeriod(1)  # 1 ms timers instead of the default ~16 ms
 
     cfg = load_config()
-    rules = cfg["rules"]
-    items = cfg["watchlist"]
-    inbox = queue.Queue()
-
-    def poller():
-        while True:
-            for it in items:
-                try:
-                    inbox.put((it["symbol"], fetch_quote(it["symbol"]), None))
-                except Exception as e:
-                    inbox.put((it["symbol"], None, str(e)))
-            time.sleep(cfg["poll_seconds"])
-
-    threading.Thread(target=poller, daemon=True).start()
-
+    rules, items = cfg["rules"], cfg["watchlist"]
     root = tk.Tk()
     scale = root.winfo_fpixels("1i") / 96.0  # the process is DPI-aware, so pixel sizes must be scaled by hand
 
     def px(n):
         return int(n * scale)
 
+    def prof():
+        return cfg["profiles"][cfg["active_profile"]]
+
+    def T(key, **kw):
+        return tr(prof()["lang"], key, **kw)
+
+    UI = "Microsoft YaHei UI"  # has both Latin and Chinese glyphs
     W, PAD, SPARK_H = px(360), px(10), px(26)
     root.overrideredirect(True)
     root.attributes("-topmost", True)
-    root.attributes("-alpha", 0.94)
+    root.attributes("-alpha", 0.96)
     root.configure(bg=AMBER)
-    frame = tk.Frame(root, bg=BG)
-    frame.pack(padx=1, pady=1, fill="both", expand=True)
 
-    head = tk.Frame(frame, bg=BG, cursor="fleur")
-    head.pack(fill="x", padx=PAD, pady=(8, 4))
-    tk.Label(head, text="moomoo overlay", bg=BG, fg=FG, font=("Segoe UI Semibold", 10)).pack(side="left")
-    close = tk.Label(head, text="✕", bg=BG, fg=DIM, font=("Segoe UI", 10), cursor="hand2")
-    close.pack(side="right")
-    close.bind("<Button-1>", lambda e: root.destroy())
-    status = tk.Label(head, text="looking for moomoo…", bg=BG, fg=DIM, font=("Segoe UI", 8))
-    status.pack(side="right", padx=8)
+    ui = {}                       # widgets of the current build; replaced when profile or language changes
+    stats, log, last_fired = {}, [], {}
+    painted = collections.deque(maxlen=5000)
 
-    rows = {}
-    for it in items:
-        box = tk.Frame(frame, bg=BG)
-        box.pack(fill="x", padx=PAD, pady=3)
-        top = tk.Frame(box, bg=BG)
-        top.pack(fill="x")
-        tk.Label(top, text=it["symbol"], bg=BG, fg=FG, font=("Segoe UI Semibold", 10)).pack(side="left")
-        tk.Label(top, text=it["label"], bg=BG, fg=DIM, font=("Segoe UI", 8)).pack(side="left", padx=6)
-        chg = tk.Label(top, text="", bg=BG, fg=DIM, font=("Consolas", 10))
-        chg.pack(side="right")
-        price = tk.Label(top, text="…", bg=BG, fg=FG, font=("Consolas", 11, "bold"))
-        price.pack(side="right", padx=8)
-        spark = tk.Canvas(box, width=W - 2 * PAD, height=SPARK_H, bg=BG, highlightthickness=0)
-        spark.pack(fill="x")
-        info = tk.Label(box, text="", bg=BG, fg=DIM, font=("Consolas", 8), anchor="w")
-        info.pack(fill="x")
-        rows[it["symbol"]] = {"item": it, "price": price, "chg": chg, "spark": spark, "info": info, "stats": None}
+    # ---- quotes arrive on worker threads and wake the UI thread at once (no polling timer)
+    pending, plock = {}, threading.Lock()
 
-    tk.Frame(frame, bg="#2a2f37", height=1).pack(fill="x", padx=PAD, pady=(6, 4))
-    tk.Label(frame, text="ALERTS", bg=BG, fg=DIM, font=("Segoe UI", 7, "bold"), anchor="w").pack(fill="x", padx=PAD)
-    log_lbl = tk.Label(frame, text="none yet", bg=BG, fg=DIM, font=("Consolas", 8), anchor="w",
-                       justify="left", wraplength=W - 2 * PAD)
-    log_lbl.pack(fill="x", padx=PAD)
-    log, last_fired = [], {}
+    def on_update(sym, received):
+        with plock:
+            first = not pending
+            if sym not in pending or pending[sym] is None:
+                pending[sym] = received
+        if first:
+            try:
+                root.event_generate("<<Quote>>", when="tail")
+            except (tk.TclError, RuntimeError):
+                pass  # window is closing
+
+    feed = Feed([it["symbol"] for it in items], on_update)
 
     def flash(n=6):
         root.configure(bg=AMBER if n % 2 == 0 else "#ffffff")
@@ -284,28 +149,22 @@ def run_overlay():
 
     def add_log(text, alert=True):
         log.append(time.strftime("%H:%M:%S ") + text)
-        del log[:-6]
-        log_lbl.config(text="\n".join(reversed(log)), fg=FG)
+        del log[:-5]
+        ui["log"].config(text="\n".join(reversed(log)), fg=FG)
         if alert:
             winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
             flash()
-
-    def fire(key, text):
-        now = time.time()
-        if now - last_fired.get(key, 0) >= rules["cooldown_seconds"]:
-            last_fired[key] = now
-            add_log(text)
 
     def draw_spark(cv, closes, prev_close, color):
         cv.delete("all")
         if len(closes) < 2:
             return
-        w, h = int(cv.winfo_width()) or W - 2 * PAD, SPARK_H
-        lo, hi = min(closes + [prev_close or closes[0]]), max(closes + [prev_close or closes[0]])
+        w, h = max(int(cv.winfo_width()), W - 2 * PAD), SPARK_H
+        ref = prev_close or closes[0]
+        lo, hi = min(min(closes), ref), max(max(closes), ref)
         span = (hi - lo) or 1
         ys = lambda v: 2 + (h - 4) * (1 - (v - lo) / span)
-        if prev_close:
-            cv.create_line(0, ys(prev_close), w, ys(prev_close), fill="#2a2f37", dash=(2, 3))
+        cv.create_line(0, ys(ref), w, ys(ref), fill="#2a2f37", dash=(2, 3))
         pts = []
         for i, c in enumerate(closes):
             pts += [w * i / (len(closes) - 1), ys(c)]
@@ -314,32 +173,44 @@ def run_overlay():
     def fmt(v, spec):
         return format(v, spec) if v is not None else "--"
 
-    def pump():
-        while True:
-            try:
-                sym, data, err = inbox.get_nowait()
-            except queue.Empty:
-                break
-            row = rows[sym]
-            if err or data["price"] is None:
-                row["info"].config(text="data error: " + (err or "no price")[:44], fg=DOWN)
-                continue
-            st = analyze(data["price"], data["prev_close"], data["bars"])
-            color = DIM if st["day_pct"] is None else UP if st["day_pct"] >= 0 else DOWN
-            row["price"].config(text=f"{data['price']:,.2f}")
-            row["chg"].config(text=fmt(st["day_pct"], "+.2f") + "%", fg=color)
-            draw_spark(row["spark"], [b[1] for b in data["bars"]], data["prev_close"], color)
-            vw = "--" if st["vwap"] is None else ("above" if data["price"] >= st["vwap"] else "below")
-            row["info"].config(fg=DIM, text=(
-                f"{st['signal']:<8} RSI {fmt(st['rsi'], '.0f'):>3}  VWAP {vw:<5} "
-                f"5m {fmt(st['mom5'], '+.2f')}%  {data['currency']} {'LIVE' if data['open_now'] else 'closed'}"))
-            for key, text in evaluate_alerts(row["item"], row["stats"], st, rules):
-                fire((sym, key), text)
-            row["stats"] = st
-        root.after(300, pump)
+    def refresh(sym, received=None):
+        d, row = feed.view(sym), ui["rows"][sym]
+        if d["price"] is None:
+            if d["error"]:
+                row["info"].config(text=T("data_error", e=d["error"][:40]), fg=DOWN)
+            return
+        st = analyze(d["price"], d["prev_close"], d["bars"])
+        color = DIM if st["day_pct"] is None else UP if st["day_pct"] >= 0 else DOWN
+        row["price"].config(text=f"{d['price']:,.2f}")
+        row["chg"].config(text=fmt(st["day_pct"], "+.2f") + "%", fg=color)
+        if received is not None:  # paint the price first; everything below can follow a moment later
+            root.update_idletasks()
+            painted.append((time.perf_counter() - received) * 1000)
+        draw_spark(row["spark"], [b[4] for b in d["bars"]], d["prev_close"], color)
+        age = time.time() - d["ts"]
+        tag = T("closed") if not d["open_now"] else T("live") if age < 90 else T("delayed", m=int(age // 60))
+        vw = "--" if st["vwap"] is None else T("above" if d["price"] >= st["vwap"] else "below")
+        row["info"].config(fg=DIM, text=(f"{T(st['signal'])}  RSI {fmt(st['rsi'], '.0f')}  VWAP {vw}  "
+                                         f"5m {fmt(st['mom5'], '+.2f')}%  {d['currency']}  {tag}"))
+        if d["open_now"]:
+            for key, vals in evaluate_alerts(row["item"], stats.get(sym), st, rules):
+                now = time.time()
+                if now - last_fired.get((sym, key), 0) >= rules["cooldown_seconds"]:
+                    last_fired[(sym, key)] = now
+                    add_log(T(key, s=sym, **vals))
+        stats[sym] = st
+
+    def on_quote(_=None):
+        with plock:
+            todo = dict(pending)
+            pending.clear()
+        for sym, received in todo.items():
+            refresh(sym, received)
+
+    root.bind("<<Quote>>", on_quote)
 
     # ---- follow the moomoo window
-    state = {"hwnd": None, "off": [px(16), px(70)]}
+    state = {"hwnd": None, "off": [px(16), px(70)], "geo": None}
 
     def moomoo_rect():
         h = state["hwnd"]
@@ -356,14 +227,18 @@ def run_overlay():
         else:
             if root.state() == "withdrawn":
                 root.deiconify()
+                root.attributes("-topmost", True)
             if r is None:
-                status.config(text="moomoo not found", fg=DOWN)
-                root.geometry(f"+{root.winfo_screenwidth() - W - px(24)}+{px(40)}")
+                geo, text, color = f"+{root.winfo_screenwidth() - W - px(24)}+{px(40)}", T("not_found"), DOWN
             else:
-                status.config(text="● attached to moomoo", fg=UP)
-                root.geometry(f"+{r[2] - W - state['off'][0]}+{r[1] + state['off'][1]}")
-            root.attributes("-topmost", True)
-        root.after(150, follow)
+                geo, text, color = f"+{r[2] - W - state['off'][0]}+{r[1] + state['off'][1]}", T("attached"), UP
+            if geo != state["geo"]:
+                state["geo"] = geo
+                root.geometry(geo)
+            if ui["status"].cget("text") != text:
+                ui["status"].config(text=text, fg=color)
+        # every frame while attached; searching for the window is slower, so do that twice a second
+        root.after(16 if state["hwnd"] else 500, follow)
 
     drag = {}
 
@@ -373,15 +248,11 @@ def run_overlay():
     def drag_move(e):
         state["off"] = [drag["off"][0] - (e.x_root - drag["x"]), drag["off"][1] + (e.y_root - drag["y"])]
 
-    for wdg in (head, *head.winfo_children()[:1]):
-        wdg.bind("<Button-1>", drag_start)
-        wdg.bind("<B1-Motion>", drag_move)
-
     # ---- dry-run click
     def pick_target():
         r = moomoo_rect()
         if not isinstance(r, tuple):
-            return add_log("moomoo window not available", alert=False)
+            return add_log(T("no_window"), alert=False)
         sm = user32.GetSystemMetrics
         cap = tk.Toplevel(root)
         cap.overrideredirect(True)
@@ -389,7 +260,7 @@ def run_overlay():
         cap.attributes("-alpha", 0.3)
         cap.configure(bg="black", cursor="crosshair")
         cap.geometry(f"{sm(78)}x{sm(79)}+{sm(76)}+{sm(77)}")
-        tk.Label(cap, text="Click the spot in moomoo to target  (Esc to cancel)", bg="black", fg="white",
+        tk.Label(cap, text=T("pick"), bg="black", fg="white",
                  font=("Segoe UI", 18)).place(relx=0.5, rely=0.08, anchor="center")
 
         def chosen(e):
@@ -397,10 +268,10 @@ def run_overlay():
             fy = (e.y_root - r[1]) / (r[3] - r[1])
             cap.destroy()
             if not (0 <= fx <= 1 and 0 <= fy <= 1):
-                return add_log("target was outside moomoo; kept old one", alert=False)
+                return add_log(T("outside"), alert=False)
             cfg["click_target"] = {"fx": round(fx, 4), "fy": round(fy, 4)}
             save_config(cfg)
-            add_log(f"click target set to {fx:.0%}, {fy:.0%} of the window", alert=False)
+            add_log(T("target_set", x=f"{fx:.0%}", y=f"{fy:.0%}"), alert=False)
 
         cap.bind("<Button-1>", chosen)
         cap.bind("<Escape>", lambda e: cap.destroy())
@@ -409,7 +280,7 @@ def run_overlay():
     def dry_click():
         r = moomoo_rect()
         if not isinstance(r, tuple):
-            return add_log("moomoo window not available", alert=False)
+            return add_log(T("no_window"), alert=False)
         t = cfg["click_target"]
         x = int(r[0] + t["fx"] * (r[2] - r[0]))
         y = int(r[1] + t["fy"] * (r[3] - r[1]))
@@ -435,157 +306,213 @@ def run_overlay():
 
         pulse()
         # Deliberately no SendInput / mouse_event here: this build only shows the target.
-        add_log(f"DRY RUN: would click moomoo at ({x}, {y}); no input sent", alert=False)
+        add_log(T("dry_text", x=x, y=y), alert=False)
 
-    paper_lbl = tk.Label(frame, text="", bg=BG, fg=DIM, font=("Consolas", 8), anchor="w")
-    paper_lbl.pack(fill="x", padx=PAD, pady=(6, 0))
-
-    def show_paper():
+    # ---- paper trading
+    def read_paper():
         try:
             with open(PAPER_STATE, encoding="utf-8") as f:
                 ps = json.load(f)
-            total = ps["total_pnl_usd"]
-            live = "running" if time.time() < ps["ends"] and time.time() - ps["updated"] < 60 else "ended"
-            paper_lbl.config(fg=UP if total >= 0 else DOWN, text=(
-                f"PAPER P&L {total:+,.2f} USD  {len(ps['trades'])} trades  "
-                f"{sum(1 for p in ps['positions'].values() if p['qty'])} open  ({live})"))
+            return ps, time.time() < ps["ends"] and time.time() - ps["updated"] < 30
         except (OSError, ValueError, KeyError):
-            paper_lbl.config(text="PAPER P&L: no run yet", fg=DIM)
-        root.after(2000, show_paper)
+            return None, False
 
-    show_paper()
+    def show_paper():
+        ps, live = read_paper()
+        if ps:
+            total = ps["total_pnl_usd"]
+            ui["paper"].config(fg=UP if total >= 0 else DOWN, text=T(
+                "paper", pnl=f"{total:+,.2f}", n=len(ps["trades"]),
+                o=sum(1 for p in ps["positions"].values() if p["qty"]), state=T("running" if live else "ended")))
+        else:
+            ui["paper"].config(text=T("paper_none"), fg=DIM)
+        root.after(1000, show_paper)
 
-    btns = tk.Frame(frame, bg=BG)
-    btns.pack(fill="x", padx=PAD, pady=(6, 10))
-    for text, cmd in (("Test alert", lambda: add_log("TEST alert: AAPL crossed above 999")),
-                      ("Set click target", pick_target),
-                      ("Dry-run click", dry_click)):
-        tk.Button(btns, text=text, command=cmd, bg="#232831", fg=FG, activebackground="#2f3641",
-                  activeforeground=FG, relief="flat", font=("Segoe UI", 8), padx=8, pady=3,
-                  cursor="hand2").pack(side="left", padx=(0, 6))
+    def start_paper():
+        if read_paper()[1]:
+            return add_log(T("paper_busy"), alert=False)
+        subprocess.Popen([sys.executable, os.path.join(HERE, "overlay.py"), "--paper", "60"], cwd=HERE,
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+        add_log(T("paper_started"), alert=False)
 
-    root.geometry(f"{W}x{root.winfo_reqheight()}")
-    root.update_idletasks()
-    root.geometry(f"{W}x{frame.winfo_reqheight() + 2}")
+    # ---- menus and layout
+    def set_profile(key):
+        cfg["active_profile"] = key
+        save_config(cfg)
+        build()
+
+    def set_lang(lang):
+        prof()["lang"] = lang
+        save_config(cfg)
+        build()
+
+    def set_strategy(market, key):
+        prof()["strategies"][market] = key
+        save_config(cfg)  # a running paper test picks this up within a second
+        build()
+        add_log(T("deployed", market=T("market_" + market), name=T("strat_" + key)), alert=False)
+
+    def menu(parent, text, choices, command):
+        """A dropdown. choices is [(key, label)]."""
+        b = tk.Menubutton(parent, text=text + "  ▾", bg="#232831", fg=FG, activebackground="#2f3641",
+                          activeforeground=FG, relief="flat", font=(UI, 8), padx=px(6), pady=px(2), cursor="hand2", anchor="w")
+        m = tk.Menu(b, tearoff=0, bg="#232831", fg=FG, activebackground="#3a4352", activeforeground=FG, font=(UI, 9))
+        for key, label in choices:
+            m.add_command(label=label, command=lambda k=key: command(k))
+        b.config(menu=m)
+        return b
+
+    def build():
+        if "frame" in ui:
+            ui["frame"].destroy()
+        frame = ui["frame"] = tk.Frame(root, bg=BG)
+        frame.pack(padx=1, pady=1, fill="both", expand=True)
+
+        head = tk.Frame(frame, bg=BG, cursor="fleur")
+        head.pack(fill="x", padx=PAD, pady=(px(6), px(2)))
+        title = tk.Label(head, text=T("title"), bg=BG, fg=FG, font=(UI, 10, "bold"))
+        title.pack(side="left")
+        close = tk.Label(head, text="✕", bg=BG, fg=DIM, font=(UI, 10), cursor="hand2")
+        close.pack(side="right")
+        close.bind("<Button-1>", lambda e: root.destroy())
+        ui["status"] = tk.Label(head, text=T("looking"), bg=BG, fg=DIM, font=(UI, 8))
+        ui["status"].pack(side="right", padx=px(6))
+        for wdg in (head, title):
+            wdg.bind("<Button-1>", drag_start)
+            wdg.bind("<B1-Motion>", drag_move)
+
+        bar = tk.Frame(frame, bg=BG)
+        bar.pack(fill="x", padx=PAD, pady=px(2))
+        tk.Label(bar, text=T("profile"), bg=BG, fg=DIM, font=(UI, 8)).pack(side="left")
+        menu(bar, prof()["label"], [(k, p["label"]) for k, p in cfg["profiles"].items()], set_profile).pack(side="left", padx=px(6))
+        menu(bar, "中文" if prof()["lang"] == "zh" else "English", [("en", "English"), ("zh", "中文")], set_lang).pack(side="right")
+        names = [(k, T("strat_" + k)) for k in STRATEGIES]
+        for mk in sorted({market_of(it["symbol"]) for it in items}, reverse=True):
+            line = tk.Frame(frame, bg=BG)
+            line.pack(fill="x", padx=PAD, pady=px(1))
+            tk.Label(line, text=f"{T('strategy')} {T('market_' + mk)}", bg=BG, fg=DIM, font=(UI, 8), width=13,
+                     anchor="w").pack(side="left")
+            cur = prof()["strategies"].get(mk, "dad")
+            menu(line, T("strat_" + cur), names, lambda k, m=mk: set_strategy(m, k)).pack(side="left", fill="x", expand=True)
+
+        ui["rows"] = {}
+        for it in items:
+            box = tk.Frame(frame, bg=BG)
+            box.pack(fill="x", padx=PAD, pady=px(2))
+            top = tk.Frame(box, bg=BG)
+            top.pack(fill="x")
+            label = it.get("label_zh", it["label"]) if prof()["lang"] == "zh" else it["label"]
+            tk.Label(top, text=it["symbol"], bg=BG, fg=FG, font=(UI, 10, "bold")).pack(side="left")
+            tk.Label(top, text=label, bg=BG, fg=DIM, font=(UI, 8)).pack(side="left", padx=px(4))
+            chg = tk.Label(top, text="", bg=BG, fg=DIM, font=("Consolas", 10), width=7, anchor="e")
+            chg.pack(side="right")
+            price = tk.Label(top, text="…", bg=BG, fg=FG, font=("Consolas", 11, "bold"), width=9, anchor="e")
+            price.pack(side="right", padx=px(4))
+            spark = tk.Canvas(box, width=W - 2 * PAD, height=SPARK_H, bg=BG, highlightthickness=0)
+            spark.pack(fill="x")
+            info = tk.Label(box, text="", bg=BG, fg=DIM, font=(UI, 8), anchor="w")
+            info.pack(fill="x")
+            ui["rows"][it["symbol"]] = {"item": it, "price": price, "chg": chg, "spark": spark, "info": info}
+
+        tk.Frame(frame, bg="#2a2f37", height=1).pack(fill="x", padx=PAD, pady=(px(4), px(2)))
+        tk.Label(frame, text=T("alerts"), bg=BG, fg=DIM, font=(UI, 7, "bold"), anchor="w").pack(fill="x", padx=PAD)
+        ui["log"] = tk.Label(frame, text="\n".join(reversed(log)) or T("none_yet"), bg=BG, fg=FG if log else DIM,
+                             font=(UI, 8), anchor="nw", justify="left", wraplength=W - 2 * PAD, height=5)
+        ui["log"].pack(fill="x", padx=PAD)
+        ui["paper"] = tk.Label(frame, text="", bg=BG, fg=DIM, font=(UI, 8, "bold"), anchor="w")
+        ui["paper"].pack(fill="x", padx=PAD, pady=(px(4), 0))
+        btns = tk.Frame(frame, bg=BG)
+        btns.pack(fill="x", padx=PAD, pady=(px(4), px(2)))
+        for key, cmd in (("paper_start", start_paper), ("test_alert", lambda: add_log(T("test_text"))),
+                         ("set_target", pick_target), ("dry_click", dry_click)):
+            b = ui[key] = tk.Button(btns, text=T(key), command=cmd, bg="#232831", fg=FG, activebackground="#2f3641",
+                                    activeforeground=FG, relief="flat", font=(UI, 8), padx=px(5), pady=px(2), cursor="hand2")
+            b.pack(side="left", padx=(0, px(4)))
+        tk.Label(frame, text=T("footer"), bg=BG, fg=DIM, font=(UI, 7), anchor="w").pack(fill="x", padx=PAD, pady=(0, px(4)))
+        root.update_idletasks()
+        root.geometry(f"{W}x{frame.winfo_reqheight() + 2}")
+        for it in items:
+            refresh(it["symbol"])
+
+    build()
+    if script:
+        script(root, ui, {"profile": set_profile, "lang": set_lang, "strategy": set_strategy, "log": log})
     follow()
-    pump()
+    show_paper()
+    feed.start()
+    if measure:
+        root.after(measure * 1000, root.destroy)
     root.mainloop()
+    feed.stop = True
+    return list(painted)
 
 
-# -------------------------------------------------------------- selftest
+# -------------------------------------------------------- checks and timing
 
 def selftest():
-    sys.stdout.reconfigure(encoding="utf-8")
     cfg = load_config()
     hwnd = find_moomoo()
     print("moomoo window:", _rect(hwnd) if hwnd else "NOT FOUND")
+    feed = Feed([it["symbol"] for it in cfg["watchlist"]], lambda s, t: None).start()
+    time.sleep(5)
     for it in cfg["watchlist"]:
-        try:
-            d = fetch_quote(it["symbol"])
-        except Exception as e:
-            print(f"{it['symbol']:<10} FETCH FAILED: {e}")
+        d = feed.view(it["symbol"])
+        if d["price"] is None:
+            print(f"{it['symbol']:<10} NO DATA: {d['error']}")
             continue
         st = analyze(d["price"], d["prev_close"], d["bars"])
-        print(f"{it['symbol']:<10} {d['price']:>10,.2f} {d['currency']:<3} "
-              f"day {st['day_pct'] if st['day_pct'] is None else round(st['day_pct'], 2)}%  "
-              f"bars {st['bars']}  RSI {st['rsi'] and round(st['rsi'])}  "
-              f"VWAP {st['vwap'] and round(st['vwap'], 2)}  5m {st['mom5'] and round(st['mom5'], 2)}%  "
-              f"{st['signal']}  {'LIVE' if d['open_now'] else 'closed'}")
-        prev, fired = None, []
-        for i in range(2, len(d["bars"]) + 1):
-            cur = analyze(d["bars"][i - 1][1], d["prev_close"], d["bars"][:i])
-            fired += [(d["bars"][i - 1][0], text) for _, text in evaluate_alerts(it, prev, cur, cfg["rules"])]
-            prev = cur
-        print(f"           replay of the session's bars -> {len(fired)} alerts")
-        for ts, text in fired[:4]:
-            print("            ", time.strftime("%H:%M", time.localtime(ts)), text)
+        print(f"{it['symbol']:<10} {d['price']:>10,.2f} {d['currency']}  day {fmt_or(st['day_pct'], '+.2f')}%  bars {st['bars']}  "
+              f"RSI {fmt_or(st['rsi'], '.0f')}  {st['signal']}  quote age {time.time() - d['ts']:,.1f} s via {d['source']}  "
+              f"{'open' if d['open_now'] else 'closed'}")
 
 
-# ---------------------------------------------------------- paper trading
+def fmt_or(v, spec):
+    return format(v, spec) if v is not None else "--"
 
-def run_paper(minutes, alloc_usd=25_000.0):
-    """Simulated ledger only: fills at the last quoted price, no fees, nothing is sent to moomoo.
 
-    Demo rule per symbol: buy when the signal turns Bullish (price above VWAP and SMA20, RSI > 50),
-    sell when it turns Bearish. Trades only while that symbol's market is open.
-    """
-    sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
+def latency():
+    """Time each stage against its floor, so what is left can be attributed."""
+    def rtt(host, n=9):
+        out = []
+        for _ in range(n):
+            t = time.perf_counter()
+            socket.create_connection((host, 443), 5).close()
+            out.append((time.perf_counter() - t) * 1000)
+        return statistics.median(out)
+
+    def timed(fn, n=15):
+        fn()  # open the connection first
+        out = []
+        for _ in range(n):
+            t = time.perf_counter()
+            fn()
+            out.append((time.perf_counter() - t) * 1000)
+            time.sleep(0.1)
+        return statistics.median(out)
+
     cfg = load_config()
-    items = [it for it in cfg["watchlist"] if not it["symbol"].startswith("^")]  # an index can't be traded
-    pos = {it["symbol"]: {"qty": 0, "avg": 0.0, "last": None, "ccy": "USD", "realized": 0.0,
-                          "unrealized": 0.0, "open_now": False, "signal": "n/a"} for it in items}
-    fx, trades = {"USD": 1.0}, []
-    started = time.time()
-    ends = started + minutes * 60
-    with open(PAPER_TRADES, "w", encoding="utf-8") as f:
-        f.write("time,symbol,side,qty,price,currency,realized_pnl\n")
-
-    def rate(ccy):  # units of ccy per 1 USD
-        if ccy not in fx:
-            fx[ccy] = fetch_quote(ccy + "=X")["price"]
-        return fx[ccy]
-
-    def trade(sym, side, qty, price, ccy, realized=0.0):
-        row = [time.strftime("%Y-%m-%d %H:%M:%S"), sym, side, qty, round(price, 4), ccy, round(realized, 2)]
-        trades.append(row)
-        with open(PAPER_TRADES, "a", encoding="utf-8") as f:
-            f.write(",".join(map(str, row)) + "\n")
-        print("TRADE", *row)
-
-    def snapshot():
-        total = sum((p["realized"] + p["unrealized"]) / rate(p["ccy"]) for p in pos.values())
-        with open(PAPER_STATE, "w", encoding="utf-8") as f:
-            json.dump({"started": started, "ends": ends, "updated": time.time(), "fx": fx,
-                       "alloc_usd": alloc_usd, "positions": pos, "trades": trades,
-                       "total_pnl_usd": round(total, 2)}, f, indent=1)
-        return total
-
-    print(f"paper run: {minutes} min, {alloc_usd:,.0f} USD per symbol, symbols {list(pos)}")
-    tick = 0
-    while time.time() < ends:
-        for it in items:
-            sym, p = it["symbol"], pos[it["symbol"]]
-            try:
-                d = fetch_quote(sym)
-                if d["price"] is None:
-                    continue
-                st = analyze(d["price"], d["prev_close"], d["bars"])
-                price, ccy = d["price"], d["currency"] or "USD"
-                p.update(last=price, ccy=ccy, open_now=d["open_now"], signal=st["signal"])
-                if d["open_now"]:
-                    if p["qty"] == 0 and st["signal"] == "Bullish":
-                        lot = 100 if sym.endswith((".SS", ".SZ")) else 1
-                        qty = int(alloc_usd * rate(ccy) / price / lot) * lot
-                        if qty > 0:
-                            p.update(qty=qty, avg=price)
-                            trade(sym, "BUY", qty, price, ccy)
-                    elif p["qty"] > 0 and st["signal"] == "Bearish":
-                        gain = (price - p["avg"]) * p["qty"]
-                        p["realized"] += gain
-                        trade(sym, "SELL", p["qty"], price, ccy, gain)
-                        p.update(qty=0, avg=0.0)
-                p["unrealized"] = (price - p["avg"]) * p["qty"] if p["qty"] else 0.0
-            except Exception as e:
-                print("fetch error", sym, e)
-        total = snapshot()
-        if tick % 30 == 0:
-            print(time.strftime("%H:%M:%S"), f"P&L {total:+,.2f} USD |",
-                  " | ".join(f"{s} {p['signal']} qty {p['qty']} {'LIVE' if p['open_now'] else 'closed'}"
-                             for s, p in pos.items()))
-        tick += 1
-        time.sleep(max(0, min(cfg["poll_seconds"], ends - time.time())))
-
-    total = snapshot()
-    print("\n=== PAPER RESULT ===")
-    for s, p in pos.items():
-        print(f"{s:<10} realized {p['realized']:+,.2f} {p['ccy']}  unrealized {p['unrealized']:+,.2f} {p['ccy']}"
-              f"  open qty {p['qty']} @ {p['avg']}  last {p['last']}")
-    print(f"trades: {len(trades)}   TOTAL P&L: {total:+,.2f} USD")
+    cn = [it["symbol"] for it in cfg["watchlist"] if is_cn(it["symbol"])] or ["600519.SS"]
+    y = Http(YAHOO)
+    print(f"Yahoo    network round trip {rtt(YAHOO):6.1f} ms   history request {timed(lambda: yahoo_chart(y, 'AAPL')):6.1f} ms")
+    for name, (host, fetch) in CN_SOURCES.items():
+        h = Http(host)
+        print(f"{name.title():<8} network round trip {rtt(host):6.1f} ms   quote request   {timed(lambda: fetch(h, cn)):6.1f} ms")
+    raw = run_overlay(measure=30)
+    n = len(cfg["watchlist"])
+    print("first paint of each symbol at startup:", ", ".join(f"{x:.1f}" for x in raw[:n]), "ms")
+    got = sorted(raw[n:])
+    if got:
+        print(f"quote received -> price painted: median {statistics.median(got):.2f} ms, "
+              f"95th pct {got[int(len(got) * .95)]:.2f} ms, max {got[-1]:.2f} ms ({len(got)} quotes)")
 
 
 if __name__ == "__main__":
+    if sys.stdout:
+        sys.stdout.reconfigure(encoding="utf-8")
     if "--selftest" in sys.argv:
         selftest()
+    elif "--latency" in sys.argv:
+        latency()
     elif "--paper" in sys.argv:
         run_paper(float(sys.argv[sys.argv.index("--paper") + 1]))
     else:

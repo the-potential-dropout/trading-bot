@@ -1,10 +1,14 @@
 {
-  "poll_seconds": 10,
+  "active_profile": "sheng",
+  "profiles": {
+    "sheng": { "label": "Sheng", "lang": "en", "strategies": { "US": "sheng", "CN": "sheng" } },
+    "dad":   { "label": "Dad / 爸爸", "lang": "zh", "strategies": { "US": "dad", "CN": "dad" } }
+  },
   "watchlist": [
-    { "symbol": "AAPL",      "label": "Apple",            "above": null, "below": null },
-    { "symbol": "MSFT",      "label": "Microsoft",        "above": null, "below": null },
-    { "symbol": "^GSPC",     "label": "S&P 500",          "above": null, "below": null },
-    { "symbol": "600519.SS", "label": "Kweichow Moutai",  "above": null, "below": null }
+    { "symbol": "AAPL",      "label": "Apple",           "label_zh": "苹果",     "above": null, "below": null },
+    { "symbol": "MSFT",      "label": "Microsoft",       "label_zh": "微软",     "above": null, "below": null },
+    { "symbol": "^GSPC",     "label": "S&P 500",         "label_zh": "标普500",  "above": null, "below": null },
+    { "symbol": "600519.SS", "label": "Kweichow Moutai", "label_zh": "贵州茅台", "above": null, "below": null }
   ],
   "rules": {
     "move_5m_pct": 0.5,
