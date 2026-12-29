@@ -5,20 +5,26 @@ valued at the bid. Shanghai/Shenzhen rules are respected: lots of 100, and share
 """
 import csv
 import datetime as dt
+import gc
 import json
 import os
 import queue
 import sys
+import threading
 import time
 
 from costs import fees, fill_price, round_trip
 from feed import CN_TZ, YAHOO, Feed, Http, is_cn, yahoo_chart
-from strategies import STRATEGIES, ann_vol, market_of, worth_entering
+from kernels import daily_weight
+from strategies import STRATEGIES, market_of, worth_entering
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "config.json")
 PAPER_STATE = os.path.join(HERE, "paper_state.json")
 PAPER_TRADES = os.path.join(HERE, "paper_trades.csv")
+TRADED_AS = {"^GSPC": "SPY"}  # an index cannot be bought, its fund can
+BORROW_RATE = 0.06        # assumed yearly cost of positions above 1x
+DAILY_LOSS_LIMIT = 0.02   # of total capital: past this, no new buys that day (sells always allowed)
 
 
 def load_config():
@@ -26,102 +32,135 @@ def load_config():
         return json.load(f)
 
 
-def daily_state(http_, symbol, fn):
+def daily_state(http_, symbol, strategy):
     """(weight, yearly volatility) from completed daily bars only (today's unfinished bar is dropped)."""
     _, bars = yahoo_chart(http_, symbol, "1d", "2y")
     tz = CN_TZ if is_cn(symbol) else dt.timezone(dt.timedelta(hours=-5))
     today = dt.datetime.now(tz).date()
-    bars = [b for b in bars if dt.datetime.fromtimestamp(b[0], tz).date() < today]
-    return (fn(bars)[-1] if fn else None), ann_vol([b[4] for b in bars])[-1]
+    return daily_weight(strategy, [b for b in bars if dt.datetime.fromtimestamp(b[0], tz).date() < today])
 
 
-def run_paper(minutes, alloc_usd=25_000.0):
-    if sys.stdout:
-        sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
-    cfg, cfg_time = load_config(), os.path.getmtime(CONFIG_PATH)
-    syms = [it["symbol"] for it in cfg["watchlist"] if not it["symbol"].startswith("^")]  # an index can't be traded
-    updates, http_ = queue.Queue(), Http(YAHOO)
-    fx = {"USD": 1.0, "CNY": yahoo_chart(http_, "CNY=X")[0]["regularMarketPrice"]}
-    feed = Feed(syms, lambda s, t: updates.put((s, t))).start()
-    pos = {s: {"qty": 0, "avg": 0.0, "last": None, "ccy": feed.data[s]["currency"], "realized": 0.0, "unrealized": 0.0,
-               "fees": 0.0, "spread": 0.0, "vol": None, "note": "", "open_now": False, "strategy": "", "target": None, "done": None, "buy_day": None}
-           for s in syms}
-    trades, started = [], time.time()
-    ends, react = started + minutes * 60, []
+class Engine:
+    """Turns quotes into simulated fills.
 
-    def strategy_for(sym):
-        prof = cfg["profiles"][cfg["active_profile"]]
-        return prof["strategies"].get(market_of(sym), "dad")
+    on_quote runs directly on the thread that received the quote. The target weight is already waiting (kernels.py), so a
+    quote that changes nothing is dismissed with one comparison. Printing and file writes go to `events` for the main thread.
+    """
 
-    def retarget(sym):
-        p, key = pos[sym], strategy_for(sym)
-        spec = STRATEGIES[key]
-        p["strategy"] = key
-        w, p["vol"] = daily_state(http_, sym, spec["fn"] if spec["timeframe"] == "1d" else None)
-        p["target"] = w
+    def __init__(self, syms, feed_data, is_open, fx, alloc_usd, overrides=None):
+        self.data, self.is_open, self.fx, self.alloc, self.overrides = feed_data, is_open, fx, alloc_usd, overrides
+        self.lock, self.events, self.trades = threading.Lock(), queue.SimpleQueue(), []
+        self.react_fill, self.react_hold = [], []
+        self.halted, self.day, self.day_start, self.clock = False, dt.date.today(), 0.0, time.time()
+        self.pos = {s: {"qty": 0, "avg": 0.0, "last": None, "ccy": "CNY" if is_cn(s) else "USD", "realized": 0.0,
+                        "unrealized": 0.0, "fees": 0.0, "spread": 0.0, "exit_fees": 0.0, "vol": None, "note": "",
+                        "open_now": False, "strategy": "dad", "target": None, "done": None, "buy_day": None} for s in syms}
 
-    def fill(sym, delta, d, received):
-        p, side, mk = pos[sym], (1 if delta > 0 else -1), market_of(sym)
-        price = fill_price(mk, side, d["price"], d["bid"], d["ask"], cfg.get("fees"))
-        cost = fees(mk, side, abs(delta), price, cfg.get("fees"))
-        p["fees"] += cost
-        p["spread"] += abs(price - d["price"]) * abs(delta)  # already inside the fill price; tracked for the report
-        gain = 0.0
+    def set_target(self, sym, strategy, weight, vol):
+        with self.lock:
+            p = self.pos[sym]
+            if p["strategy"] != strategy:
+                p["done"], p["note"] = None, ""
+            p.update(strategy=strategy, target=weight, vol=vol)
+
+    def on_quote(self, sym, received):
+        with self.lock:
+            d, p = self.data[sym], self.pos[sym]
+            if d["price"] is None:
+                return
+            key = p["strategy"]
+            w = p["target"]
+            if key == "vwap":
+                w = d["session"].strategy[key].weight if d["session"] and d["session"].g.bars > 20 else None
+            traded = False
+            if w is not None and w != p["done"] and self.is_open(sym):
+                traded = self._rebalance(sym, p, w, d["price"], d["bid"], d["ask"])
+            if received is not None:
+                (self.react_fill if traded else self.react_hold).append((time.perf_counter() - received) * 1000)
+            p["last"] = d["price"]
+
+    def _rebalance(self, sym, p, w, last, bid, ask):
+        market, cn = market_of(sym), is_cn(sym)
+        lot = 100 if cn else 1
+        delta = int(self.alloc * w * self.fx[p["ccy"]] / last / lot) * lot - p["qty"]
+        if delta < 0 and cn and p["buy_day"] == dt.datetime.now(CN_TZ).date().isoformat():
+            return False  # T+1: today's shares cannot be sold today
         if delta > 0:
+            if self.halted:
+                return False
+            cost = round_trip(market, delta, last, bid, ask, self.overrides)
+            if not worth_entering(cost, p["vol"], STRATEGIES[p["strategy"]]["timeframe"]):
+                if not p["note"]:  # checked again on the next quote, in case the spread narrows
+                    p["note"] = f"skipped buy: round trip costs {cost:.2%}, too much for this stock's normal move"
+                    self.events.put(("note", sym, p["note"]))
+                return False
+        p["done"], p["note"] = w, ""
+        if not delta:
+            return False
+        side = 1 if delta > 0 else -1
+        price = fill_price(market, side, last, bid, ask, self.overrides)
+        fee, gain = fees(market, side, abs(delta), price, self.overrides), 0.0
+        p["fees"] += fee
+        p["spread"] += abs(price - last) * abs(delta)  # already inside the fill price; tracked for the report
+        if side > 0:
             p["avg"] = (p["avg"] * p["qty"] + price * delta) / (p["qty"] + delta)
             p["buy_day"] = dt.datetime.now(CN_TZ).date().isoformat()
         else:
             gain = (price - p["avg"]) * -delta
             p["realized"] += gain
         p["qty"] += delta
-        if received is not None:
-            react.append((time.perf_counter() - received) * 1000)
-        row = [time.strftime("%Y-%m-%d %H:%M:%S"), sym, p["strategy"], "BUY" if delta > 0 else "SELL", abs(delta),
-               round(price, 4), p["ccy"], round(cost, 2), round(gain, 2)]
-        trades.append(row)
-        with open(PAPER_TRADES, "a", encoding="utf-8", newline="") as f:
-            csv.writer(f).writerow(row)
-        print("TRADE", *row)
+        self.events.put(("trade", [time.strftime("%Y-%m-%d %H:%M:%S"), sym, p["strategy"], "BUY" if side > 0 else "SELL",
+                                   abs(delta), round(price, 4), p["ccy"], round(fee, 2), round(gain, 2)]))
+        return True
 
-    def on_update(sym, received):
-        d, p = feed.view(sym), pos[sym]
-        price = d["price"]
-        if price is None:
-            return
-        p.update(last=price, open_now=d["open_now"], ccy=d["currency"])
-        spec = STRATEGIES[p["strategy"]]
-        if spec["fn"] and d["open_now"]:
-            w = p["target"]
-            if spec["timeframe"] == "1m":
-                w = spec["fn"](d["bars"][:-1])[-1] if len(d["bars"]) > 21 else None
-            if w is not None and w != p["done"]:
-                lot = 100 if is_cn(sym) else 1
-                want = int(alloc_usd * w * fx[p["ccy"]] / price / lot) * lot
-                delta = want - p["qty"]
-                locked = delta < 0 and is_cn(sym) and p["buy_day"] == dt.datetime.now(CN_TZ).date().isoformat()
-                if not locked:
-                    rt = round_trip(market_of(sym), abs(delta), price, d["bid"], d["ask"], cfg.get("fees"))
-                    if delta > 0 and not worth_entering(rt, p["vol"], spec["timeframe"]):
-                        note = f"skipped buy: round trip costs {rt:.2%}, too much for this stock's normal move"
-                        if p["note"][:12] != note[:12]:
-                            print(sym, note)
-                        p["note"] = note  # checked again on the next quote, in case the spread narrows
-                    else:
-                        if delta:
-                            print(f"{sym} round-trip cost {rt:.3%}, bid {d['bid']} ask {d['ask']}")
-                            fill(sym, delta, d, received)
-                        p["done"], p["note"] = w, ""
-        exit_at = fill_price(market_of(sym), -1, price, d["bid"], d["ask"], cfg.get("fees"))
-        p["unrealized"] = (exit_at - p["avg"]) * p["qty"]
-        p["exit_fees"] = fees(market_of(sym), -1, p["qty"], exit_at, cfg.get("fees"))
+    def totals(self):
+        """Value everything at the bid: (after spread but before fees, after the fees paid so far) in US dollars."""
+        gross = paid = 0.0
+        with self.lock:
+            now, today = time.time(), dt.date.today()
+            years, self.clock = (now - self.clock) / 31_557_600, now
+            for s, p in self.pos.items():
+                d = self.data[s]
+                p["open_now"] = self.is_open(s)
+                if p["last"] is not None:
+                    out = fill_price(market_of(s), -1, p["last"], d["bid"], d["ask"], self.overrides)
+                    p["unrealized"] = (out - p["avg"]) * p["qty"]
+                    borrowed = max(0.0, out * p["qty"] - self.alloc * self.fx[p["ccy"]])
+                    p["fees"] += borrowed * BORROW_RATE * years
+                    p["exit_fees"] = fees(market_of(s), -1, p["qty"], out, self.overrides)
+                gross += (p["realized"] + p["unrealized"]) / self.fx[p["ccy"]]
+                paid += p["fees"] / self.fx[p["ccy"]]
+            net = gross - paid
+            if today != self.day:
+                self.day, self.day_start, self.halted = today, net, False
+            if not self.halted and net - self.day_start < -DAILY_LOSS_LIMIT * self.alloc * len(self.pos):
+                self.halted = True
+                self.events.put(("note", "daily loss limit reached: no new buys today"))
+        return gross, net
 
-    def totals():
-        """(before fees but after spread, after the fees paid so far)"""
-        gross = sum((p["realized"] + p["unrealized"]) / fx[p["ccy"]] for p in pos.values())
-        return gross, gross - sum(p["fees"] / fx[p["ccy"]] for p in pos.values())
+
+def run_paper(minutes, alloc_usd=25_000.0):
+    if sys.stdout:
+        sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
+    cfg, cfg_time = load_config(), os.path.getmtime(CONFIG_PATH)
+    syms = [TRADED_AS.get(it["symbol"], it["symbol"]) for it in cfg["watchlist"]]
+    syms = [s for s in dict.fromkeys(syms) if not s.startswith("^")]
+    http_ = Http(YAHOO)
+    fx = {"USD": 1.0, "CNY": yahoo_chart(http_, "CNY=X")[0]["regularMarketPrice"]}
+    feed = Feed(syms, None)
+    eng = Engine(syms, feed.data, feed.is_open, fx, alloc_usd, cfg.get("fees"))
+    feed.on_update = eng.on_quote
+    pos, trades, started = eng.pos, eng.trades, time.time()
+    ends = started + minutes * 60
+
+    def retarget(sym):
+        prof = cfg["profiles"][cfg["active_profile"]]
+        key = prof["strategies"].get(market_of(sym), "dad")
+        weight, vol = daily_state(http_, sym, key if STRATEGIES[key]["timeframe"] == "1d" else None)
+        eng.set_target(sym, key, weight, vol)
 
     def snapshot():
-        gross, net = totals()
+        gross, net = eng.totals()
         tmp = PAPER_STATE + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as f:
@@ -131,19 +170,34 @@ def run_paper(minutes, alloc_usd=25_000.0):
         except OSError:
             pass  # the overlay had it open; the next snapshot is a second away
 
+    def drain(timeout):
+        """Report what the engine did. Runs here so file and console writes never delay a quote."""
+        try:
+            kind, *rest = eng.events.get(timeout=timeout)
+        except queue.Empty:
+            return
+        if kind == "trade":
+            trades.append(rest[0])
+            with open(PAPER_TRADES, "a", encoding="utf-8", newline="") as f:
+                csv.writer(f).writerow(rest[0])
+            print("TRADE", *rest[0])
+        else:
+            print(*rest)
+
     with open(PAPER_TRADES, "w", encoding="utf-8", newline="") as f:
         csv.writer(f).writerow("time,symbol,strategy,side,qty,price,currency,fees,realized_pnl".split(","))
     for s in syms:
-        retarget(s)
+        retarget(s)  # targets are ready before the first quote arrives
+    sys.setswitchinterval(0.0005)  # a quote thread waits at most 0.5 ms for the interpreter, not 5 ms
+    gc.collect()
+    gc.freeze()
+    feed.start()
     print(f"paper run: {minutes} min, {alloc_usd:,.0f} USD per symbol, profile {cfg['active_profile']}")
     print("targets:", ", ".join(f"{s} [{p['strategy']}] {p['target']}" for s, p in pos.items()))
-    next_snap = next_log = 0.0
+    next_snap, next_log = 0.0, time.time() + 5
     next_target = time.time() + 600
     while time.time() < ends:
-        try:
-            on_update(*updates.get(timeout=0.5))
-        except queue.Empty:
-            pass
+        drain(0.25)
         now = time.time()
         if now >= next_snap:
             next_snap = now + 1
@@ -152,23 +206,25 @@ def run_paper(minutes, alloc_usd=25_000.0):
             if m != cfg_time or now >= next_target:  # a strategy picked in the menu takes effect here
                 try:
                     cfg, cfg_time, next_target = load_config(), m, now + 600
+                    eng.overrides = cfg.get("fees")
                     for s in syms:
                         old = pos[s]["strategy"]
                         retarget(s)
                         if pos[s]["strategy"] != old:
-                            pos[s]["done"] = None
                             print("strategy", s, old, "->", pos[s]["strategy"])
                 except Exception as e:
                     next_target = now + 30
                     print("retarget failed:", e)
         if now >= next_log:
             next_log = now + 300
-            gross, net = totals()
+            gross, net = eng.totals()
             print(time.strftime("%H:%M:%S"), f"gross {gross:+,.2f} net {net:+,.2f} USD |",
                   " | ".join(f"{s} {p['last']} qty {p['qty']} {'open' if p['open_now'] else 'closed'}" for s, p in pos.items()))
     feed.stop = True
+    while not eng.events.empty():
+        drain(0.01)
     snapshot()
-    gross, net = totals()
+    gross, net = eng.totals()
     print("\n=== PAPER RESULT ===")
     for s, p in pos.items():
         print(f"{s:<10} [{p['strategy']}] qty {p['qty']} @ {p['avg']:.2f} last {p['last']}  realized {p['realized']:+,.2f}"
@@ -176,5 +232,7 @@ def run_paper(minutes, alloc_usd=25_000.0):
     leave = sum(p.get("exit_fees", 0.0) / fx[p["ccy"]] for p in pos.values())
     print(f"trades: {len(trades)}   BEFORE FEES: {gross:+,.2f} USD   NET P&L: {net:+,.2f} USD"
           f"   net if everything were sold now: {net - leave:+,.2f} USD")
-    if react:
-        print(f"quote received to simulated fill: {', '.join(f'{x:.2f}' for x in react[:10])} ms")
+    for name, x in (("a simulated fill", eng.react_fill), ("a decision to hold", eng.react_hold)):
+        if x:
+            x = sorted(x)
+            print(f"bytes received to {name}: median {x[len(x) // 2] * 1000:.0f} us, worst {x[-1] * 1000:.0f} us ({len(x)})")

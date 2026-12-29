@@ -16,7 +16,9 @@ FEES = {
 
 
 def schedule(market, overrides=None):
-    return {**FEES.get(market, FEES["US"]), **((overrides or {}).get(market) or {})}
+    base = FEES.get(market, FEES["US"])
+    mine = overrides.get(market) if overrides else None
+    return {**base, **mine} if mine else base
 
 
 def fees(market, side, qty, price, overrides=None):

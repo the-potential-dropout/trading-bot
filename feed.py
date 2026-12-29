@@ -16,6 +16,8 @@ import threading
 import time
 import urllib.parse
 
+from kernels import Session
+
 UA = {"User-Agent": "Mozilla/5.0"}
 YAHOO = "query1.finance.yahoo.com"
 STREAM = "streamer.finance.yahoo.com"
@@ -38,11 +40,21 @@ def cn_open(now=None):
     return t.weekday() < 5 and (570 <= m < 690 or 780 <= m < 900)
 
 
+_days = {}
+
+
+def cn_epoch(date, clock):
+    """Timestamp from "20261229" and "131022". The date part is cached; strptime would cost more than the strategy."""
+    if date not in _days:
+        _days[date] = dt.datetime.strptime(date, "%Y%m%d").replace(tzinfo=CN_TZ).timestamp()
+    return _days[date] + int(clock[:2]) * 3600 + int(clock[2:4]) * 60 + int(clock[4:6])
+
+
 class Http:
     """One kept-alive HTTPS connection; reconnects once if the server dropped it."""
 
     def __init__(self, host):
-        self.host, self.conn = host, None
+        self.host, self.conn, self.received = host, None, 0.0
 
     def get(self, path, headers=UA):
         for attempt in (0, 1):
@@ -52,6 +64,7 @@ class Http:
                 self.conn.request("GET", path, headers=headers)
                 r = self.conn.getresponse()
                 body = r.read()
+                self.received = time.perf_counter()  # before any parsing
                 if r.status != 200:
                     raise OSError(f"HTTP {r.status} from {self.host}")
                 return body
@@ -83,7 +96,7 @@ def tencent_quotes(http_, symbols):
             continue
         code, f = part.split("=")[0].strip()[2:], part.split("~")
         if code in by_code and float(f[3]) > 0:
-            ts = dt.datetime.strptime(f[30], "%Y%m%d%H%M%S").replace(tzinfo=CN_TZ).timestamp()
+            ts = cn_epoch(f[30][:8], f[30][8:])
             out[by_code[code]] = (float(f[3]), float(f[4]), ts, int(float(f[6])), float(f[9]), float(f[19]))
     return out
 
@@ -96,7 +109,7 @@ def sina_quotes(http_, symbols):
     for line in text.splitlines():
         code, f = line.split("=")[0][-8:], line.split('"')[1].split(",") if '"' in line else []
         if code in by_code and len(f) > 31 and float(f[3]) > 0:
-            ts = dt.datetime.strptime(f[30] + f[31], "%Y-%m-%d%H:%M:%S").replace(tzinfo=CN_TZ).timestamp()
+            ts = cn_epoch(f[30].replace("-", ""), f[31].replace(":", ""))
             out[by_code[code]] = (float(f[3]), float(f[2]), ts, int(float(f[8]) / 100 + 0.5), float(f[6]), float(f[7]))
     return out
 
@@ -154,7 +167,7 @@ class Feed:
     def __init__(self, symbols, on_update):
         self.symbols, self.on_update = list(symbols), on_update
         self.lock, self.stop = threading.Lock(), False
-        self.data = {s: {"price": None, "prev_close": None, "currency": "CNY" if is_cn(s) else "USD", "bars": [],
+        self.data = {s: {"price": None, "prev_close": None, "currency": "CNY" if is_cn(s) else "USD", "bars": [], "session": None,
                          "ts": 0.0, "bid": None, "ask": None, "volume": -1, "period": (0, 0), "source": "", "error": None} for s in symbols}
 
     def start(self):
@@ -181,6 +194,23 @@ class Feed:
             d = self.data[symbol]
             return {**d, "bars": list(d["bars"]), "open_now": self.is_open(symbol)}
 
+    def stats(self, symbol):
+        """Live statistics from the kernel graph, or None before the first bars arrive."""
+        with self.lock:
+            d = self.data[symbol]
+            if d["session"] is None or d["price"] is None:
+                return None
+            return d["session"].live(d["price"], d["prev_close"], d["bars"][-1])
+
+    def _set_bars(self, symbol, bars, **fields):
+        """Swap in corrected history. The graph is rebuilt off to the side, and only if a closed bar changed."""
+        d = self.data[symbol]
+        old = d["bars"]
+        same = d["session"] is not None and len(old) == len(bars) and old[:-1] == bars[:-1]
+        session = d["session"] if same else Session(bars[:-1]) if bars else None
+        with self.lock:
+            d.update(fields, bars=bars, session=session)
+
     def _tick(self, symbol, price, ts, source, received, prev=None, volume=None, bid=None, ask=None):
         with self.lock:
             d = self.data[symbol]
@@ -201,6 +231,7 @@ class Feed:
             if bars:
                 minute = int(ts // 60) * 60
                 if minute > bars[-1][0]:
+                    d["session"].commit(bars[-1])  # the bar just closed: strategies update here
                     bars.append((minute, price, price, price, price, 0))
                 else:
                     t, o, h, l, _, v = bars[-1]
@@ -214,18 +245,14 @@ class Feed:
             try:
                 if is_cn(symbol):
                     bars = cn_minutes(http_, symbol)
-                    with self.lock:
-                        self.data[symbol]["bars"] = bars
+                    self._set_bars(symbol, bars)
                 else:
                     meta, bars = yahoo_chart(http_, symbol)
-                    got = time.perf_counter()
+                    got = http_.received
                     reg = (meta.get("currentTradingPeriod") or {}).get("regular") or {}
-                    with self.lock:
-                        d = self.data[symbol]
-                        d["period"] = (reg.get("start", 0), reg.get("end", 0))
-                        d["currency"] = meta.get("currency") or d["currency"]
-                        d["bars"] = bars
-                        d["prev_close"] = meta.get("chartPreviousClose") or meta.get("previousClose")
+                    self._set_bars(symbol, bars, period=(reg.get("start", 0), reg.get("end", 0)),
+                                   currency=meta.get("currency") or self.data[symbol]["currency"],
+                                   prev_close=meta.get("chartPreviousClose") or meta.get("previousClose"))
                     self._tick(symbol, meta["regularMarketPrice"], meta["regularMarketTime"], "http", got)
                 self.on_update(symbol, None)
             except Exception as e:
@@ -241,7 +268,7 @@ class Feed:
             t0 = time.perf_counter()
             try:
                 quotes = fetch(http_, symbols)
-                got = time.perf_counter()
+                got = http_.received
                 for s, (p, prev, ts, vol, bid, ask) in quotes.items():
                     self._tick(s, p, ts, source, got, prev, vol, bid, ask)
             except Exception as e:
@@ -255,8 +282,8 @@ class Feed:
         wait = 0.5
         while not self.stop:
             try:
-                for sym, price, ts in stream_ticks(symbols):
-                    got, wait = time.perf_counter(), 0.5
+                for (sym, price, ts), got in stream_ticks(symbols):
+                    wait = 0.5
                     # Outside regular hours the stream carries overnight trades; those are not the session price.
                     if sym in self.data and price and self.is_open(sym):
                         self._tick(sym, price, ts, "stream", got)
@@ -274,7 +301,7 @@ def _send_frame(sock, opcode, payload):
 
 
 def stream_ticks(symbols):
-    """Yield (symbol, price, timestamp) as Yahoo pushes them. Returns or raises when the connection ends."""
+    """Yield ((symbol, price, timestamp), received_at) as Yahoo pushes them. Returns or raises when the connection ends."""
     raw = socket.create_connection((STREAM, 443), 8)
     raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sock = ssl.create_default_context().wrap_socket(raw, server_hostname=STREAM)
@@ -300,6 +327,7 @@ def stream_ticks(symbols):
             elif n == 127:
                 n = struct.unpack(">Q", f.read(8))[0]
             body = f.read(n)
+            got = time.perf_counter()
             if op == 8:
                 return
             if op == 9:
@@ -307,6 +335,6 @@ def stream_ticks(symbols):
             elif op == 1:
                 msg = json.loads(body).get("message")
                 if msg:
-                    yield decode_tick(base64.b64decode(msg))
+                    yield decode_tick(base64.b64decode(msg)), got
     finally:
         sock.close()

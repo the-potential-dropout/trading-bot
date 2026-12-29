@@ -21,7 +21,7 @@ def _rsi(closes, n=14):
 
 
 def analyze(price, prev_close, bars):
-    """Intraday stats from 1-minute bars. Any field may be None when there is too little data."""
+    """Reference version of kernels.Session.live(): intraday stats from 1-minute bars, recalculated in full. Any field may be None when there is too little data."""
     closes = [b[4] for b in bars]
     s = {"price": price, "bars": len(bars), "day_pct": None, "sma20": None, "rsi": None,
          "vwap": None, "mom5": None, "z": None, "signal": "n/a"}

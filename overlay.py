@@ -179,7 +179,7 @@ def run_overlay(measure=0, script=None):
             if d["error"]:
                 row["info"].config(text=T("data_error", e=d["error"][:40]), fg=DOWN)
             return
-        st = analyze(d["price"], d["prev_close"], d["bars"])
+        st = feed.stats(sym) or analyze(d["price"], d["prev_close"], d["bars"])
         color = DIM if st["day_pct"] is None else UP if st["day_pct"] >= 0 else DOWN
         row["price"].config(text=f"{d['price']:,.2f}")
         row["chg"].config(text=fmt(st["day_pct"], "+.2f") + "%", fg=color)

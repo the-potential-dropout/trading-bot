@@ -93,6 +93,23 @@ def dip_buyer(bars, slow=200, buy=10, sell=65):
     return out
 
 
+def index_trend(bars, target=0.20, cap=2.0, band=0.02):
+    """Hold only above the 200-day average, sized to 20% yearly volatility, up to 2x (borrowing above 1x).
+
+    Meant for broad index funds. See beat_index.py for how it did on data it was not designed on.
+    """
+    c = [b[4] for b in bars]
+    ma, vol, out, up, w = sma(c, 200), ann_vol(c), [], False, 0.0
+    for i, p in enumerate(c):
+        if ma[i] is not None and vol[i] is not None:
+            up = p > ma[i] * (1 - band if up else 1 + band)
+            want = min(cap, target / max(vol[i], 0.01)) if up else 0.0
+            if want == 0 or w == 0 or abs(want - w) > 0.15:
+                w = want
+        out.append(w)
+    return out
+
+
 def vwap_trend(bars):
     """Intraday: in when price is above session VWAP and SMA20 with RSI > 50, out when all three flip."""
     c = [b[4] for b in bars]
@@ -113,6 +130,7 @@ STRATEGIES = {  # display names live in i18n.py as "strat_<key>"
     "breakout": {"fn": breakout,      "timeframe": "1d"},
     "dip":      {"fn": dip_buyer,     "timeframe": "1d"},
     "vwap":     {"fn": vwap_trend,    "timeframe": "1m"},
+    "index":    {"fn": index_trend,   "timeframe": "1d"},
 }
 
 MAX_COST_SHARE = 0.10  # an entry's round-trip cost may use up at most this share of the stock's typical move

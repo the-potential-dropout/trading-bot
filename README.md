@@ -30,6 +30,9 @@ python overlay.py --latency    # time every stage of the delay
 python overlay.py --paper 60   # paper-trade for 60 minutes, then print P&L
 python backtest.py             # daily strategies against buy and hold, after costs
 python research.py             # the search for an edge, including what failed
+python beat_index.py           # strategy 6 on untouched history
+python losses.py               # ways to cut losses, compared
+python test_kernels.py         # correctness and speed of the streaming kernels
 ```
 
 ## Strategies
@@ -41,6 +44,7 @@ python research.py             # the search for an edge, including what failed
 | 3. Breakout | Buy a 55-day high, sell a 20-day low |
 | 4. Dip buyer | Buy 2-day dips in an uptrend, sell the rebound |
 | 5. VWAP trend | Intraday; follows price against VWAP |
+| 6. Index trend, up to 2x | Broad index only: hold above the 200-day average, size to 20% volatility, borrow up to 2x |
 
 **Costs are part of the strategy** (`costs.py`): buys fill at the ask, sells at the bid, and every order pays commission,
 platform fee and sell-side taxes, including per-order minimums. A buy is skipped when its round-trip cost is more than 10%
@@ -59,6 +63,30 @@ Average over 16 stocks from 2017 onward, years not used for design, after costs:
 
 Strategy 1 had smaller drops but earned less. `research.py` then tried 30 variants of documented effects on 10 ETFs. The
 best before 2017 (Sharpe 0.95) fell to 0.30 afterwards, against 0.72 for holding SPY. No repeatable edge was found.
+
+`beat_index.py` fixed strategy 6 in advance and tested it on history not used before in this project:
+
+| | Strategy 6 | Buy and hold | Worst drop |
+|---|---|---|---|
+| S&P 500, 1962-2004 | 12.1% | 10.8% | -39% vs -52% |
+| S&P 500, 2005-now | 10.4% | 10.6% | -26% vs -57% |
+| Average of 7 countries | 8.4% | 8.5% | -55% vs -64% |
+
+That is smaller drops for about the same return, not a proven edge: it lagged in the UK and Australia, and its advantage is
+not statistically significant (t = 1.4 on the S&P). Dividends and foreign interest rates are approximated.
+
+### Cutting losses
+
+`losses.py` compares methods on that rule. Fixed 5% and 10% stops changed nothing because the trend exit came first. A tight
+trailing stop lowered returns. Halving positions after a 15% account loss reduced the average worst drop from 55% to 47% but
+cost 0.9% a year. The paper engine also stops buying for the day after losing 2% of capital; that is a guard against bugs
+and bad days, and was not backtested.
+
+### Speed
+
+`kernels.py` links small streaming indicators into one shared graph, so each quote updates a few numbers instead of
+recalculating history. `test_kernels.py` checks that it makes the same decisions as the plain rules and times it. The network
+is thousands of times slower than the maths, so this does not create an edge by itself.
 
 ## Limits
 
