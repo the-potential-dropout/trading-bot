@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>trading-bot: an overlay for the moomoo desktop app</title>
+<meta name="description" content="A personal-use overlay for the moomoo desktop app: watchlist, intraday analysis, alerts and simulated paper trading.">
+<style>
+  :root { --bg:#101317; --panel:#181c22; --line:#2a2f37; --fg:#e8eaed; --dim:#9aa1ab; --up:#2ecc71; --down:#ff5a5f; --warn:#f5a623; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.6 "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 48px 20px 80px; }
+  h1 { font-size: 40px; margin: 0 0 8px; letter-spacing: -0.5px; }
+  h2 { font-size: 20px; margin: 44px 0 12px; }
+  p.lead { color: var(--dim); font-size: 18px; margin: 0 0 24px; }
+  a { color: #7ab8ff; }
+  code, pre { font-family: Consolas, "Cascadia Mono", monospace; }
+  pre { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; overflow-x: auto; font-size: 14px; }
+  .warn { border: 1px solid var(--warn); background: rgba(245,166,35,.08); border-radius: 8px; padding: 14px 16px; margin: 0 0 24px; }
+  .warn strong { color: var(--warn); }
+  .btn { display:inline-block; background: var(--up); color:#06210f; font-weight:600; text-decoration:none; padding: 12px 20px; border-radius: 8px; margin-right: 10px; }
+  .btn.alt { background: transparent; color: var(--fg); border: 1px solid var(--line); }
+  ul { padding-left: 20px; }
+  li { margin: 6px 0; }
+  .disc li strong { color: var(--fg); }
+  .disc { color: var(--dim); }
+  footer { margin-top: 48px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--dim); font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>trading-bot</h1>
+  <p class="lead">An always-on-top panel for the moomoo desktop app on Windows: a watchlist, intraday analysis, alerts and simulated paper trading.</p>
+
+  <div class="warn">
+    <strong>Personal use only.</strong> This is a personal project built for the author's own use.
+    Do not use it yourself unless you understand what it does and you are okay with the risks.
+    It is not financial advice. Read the <a href="#disclaimers">disclaimers</a> before downloading.
+  </div>
+
+  <p>
+    <a class="btn" href="https://github.com/the-potential-dropout/trading-bot/archive/refs/heads/main.zip">Download (.zip)</a>
+    <a class="btn alt" href="https://github.com/the-potential-dropout/trading-bot">Source on GitHub</a>
+  </p>
+
+  <h2>What it does</h2>
+  <ul>
+    <li>Docks on the moomoo window, follows it, and hides when moomoo is minimised.</li>
+    <li>Watches AAPL, MSFT, the S&amp;P 500 and Kweichow Moutai (600519.SS) by default; the list is a JSON file you can edit.</li>
+    <li>Shows price, day change, a sparkline, RSI, VWAP position and 5-minute momentum for each symbol.</li>
+    <li>Alerts on price levels, fast moves, RSI extremes, VWAP crosses and spikes.</li>
+    <li>Dry-run click: shows where it would click in moomoo. It sends no mouse or keyboard input.</li>
+    <li>Paper trading: runs a demo rule on a simulated ledger. It places no orders anywhere.</li>
+  </ul>
+
+  <h2>Run it</h2>
+  <p>Needs Windows and Python 3.10 or newer. There are no packages to install.</p>
+<pre>python overlay.py              # the overlay
+python overlay.py --selftest   # print quotes and analysis
+python overlay.py --paper 60   # paper-trade for 60 minutes, then print P&amp;L</pre>
+
+  <h2 id="disclaimers">Disclaimers</h2>
+  <ul class="disc">
+    <li><strong>Personal use.</strong> Built for the author's own use and shared as-is. Use it only if you accept the risks.</li>
+    <li><strong>Not financial advice.</strong> Nothing here is investment, financial, legal or tax advice, or a recommendation to buy or sell anything. The author is not a licensed or registered financial adviser, broker or dealer.</li>
+    <li><strong>Risk of loss.</strong> Trading can lose money, including all of it. You alone are responsible for your decisions and for any use of this software.</li>
+    <li><strong>Simulated results.</strong> Paper-trading results are hypothetical: fills happen at the last quoted price with no fees, spread or slippage. They do not predict real results, and past performance does not indicate future results.</li>
+    <li><strong>Data.</strong> Quotes come from Yahoo Finance's public chart endpoint, not from moomoo. They can be delayed, wrong or unavailable, and must not be relied on for trading.</li>
+    <li><strong>No warranty.</strong> The software is provided "as is", without warranty of any kind, and may contain bugs. The author is not liable for any loss or damage arising from it.</li>
+    <li><strong>Not affiliated.</strong> This project is not affiliated with, endorsed by or supported by moomoo, Futu, Yahoo or any exchange. Their names and marks belong to their owners.</li>
+    <li><strong>Your responsibility to comply.</strong> Check your broker's terms and the laws where you live before automating anything around a trading app.</li>
+    <li><strong>No data collected.</strong> The author collects nothing. The program requests quotes from Yahoo Finance, which can see your IP address and the symbols you watch.</li>
+  </ul>
+
+  <h2>License</h2>
+  <p>This software is licensed under the <a href="https://github.com/the-potential-dropout/trading-bot/blob/main/LICENSE">MIT License</a>. That is a software licence; it is not a financial-services licence.</p>
+
+  <footer>trading-bot · MIT licensed · personal project, use at your own risk</footer>
+</main>
+</body>
+</html>

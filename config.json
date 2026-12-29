@@ -1,0 +1,18 @@
+{
+  "poll_seconds": 10,
+  "watchlist": [
+    { "symbol": "AAPL",      "label": "Apple",            "above": null, "below": null },
+    { "symbol": "MSFT",      "label": "Microsoft",        "above": null, "below": null },
+    { "symbol": "^GSPC",     "label": "S&P 500",          "above": null, "below": null },
+    { "symbol": "600519.SS", "label": "Kweichow Moutai",  "above": null, "below": null }
+  ],
+  "rules": {
+    "move_5m_pct": 0.5,
+    "day_move_pct": 2.0,
+    "rsi_overbought": 70,
+    "rsi_oversold": 30,
+    "spike_zscore": 3.0,
+    "cooldown_seconds": 300
+  },
+  "click_target": { "fx": 0.5, "fy": 0.5 }
+}
