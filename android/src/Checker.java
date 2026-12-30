@@ -101,7 +101,7 @@ final class Checker {
         // Unfinished bars can flicker, so stay quiet for half an hour after an alert.
         if (now.getInt("golden") == 10 && !was && System.currentTimeMillis() - now.optLong("complete_at") > 1_800_000) {
             now.put("complete_at", System.currentTimeMillis());
-            send(c, sym + " complete", title, s.t("complete"));
+            send(c, sym + " complete", title, s.t("complete") + s.t("remind"));
         }
         JSONObject sig = now.getJSONObject("signals");
         for (String name : Core.EXTRA) {

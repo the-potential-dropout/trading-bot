@@ -1,11 +1,11 @@
 VSVersionInfo(
-  ffi=FixedFileInfo(filevers=(1, 1, 0, 0), prodvers=(1, 1, 0, 0)),
+  ffi=FixedFileInfo(filevers=(1, 1, 1, 0), prodvers=(1, 1, 1, 0)),
   kids=[
     StringFileInfo([StringTable("040904B0", [
       StringStruct("FileDescription", "Trading Bot"),
       StringStruct("ProductName", "Trading Bot"),
       StringStruct("CompanyName", "the-potential-dropout"),
       StringStruct("LegalCopyright", "MIT License"),
-      StringStruct("FileVersion", "1.1.0"),
-      StringStruct("ProductVersion", "1.1.0")])]),
+      StringStruct("FileVersion", "1.1.1"),
+      StringStruct("ProductVersion", "1.1.1")])]),
     VarFileInfo([VarStruct("Translation", [1033, 1200])])])

@@ -19,6 +19,7 @@ import org.json.*;
 
 public class MainActivity extends Activity {
     static final int BG = 0xFF14171C, CARD = 0xFF1C2128, FG = 0xFFE8EAED, DIM = 0xFF9AA1AB, UP = 0xFF2ECC71, DOWN = 0xFFFF5A5F, AMBER = 0xFFF5A623;
+    private static final int NOTES = 1;  // raise this when the caveats change
     private final Handler ui = new Handler(Looper.getMainLooper());
     private Store s;
     private LinearLayout list;
@@ -63,6 +64,20 @@ public class MainActivity extends Activity {
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
         build();
+        if (s.p.getInt("notes_read", 0) < NOTES) notes();
+        else askNotifications();
+    }
+
+    /** The caveats. Shown before anything else on first start, and again whenever they change. */
+    private void notes() {
+        new AlertDialog.Builder(this).setTitle(s.t("notes_title")).setMessage(s.t("notes")).setCancelable(false)
+                .setPositiveButton(s.t("notes_ok"), (d, w) -> {
+                    s.p.edit().putInt("notes_read", NOTES).apply();
+                    askNotifications();
+                }).show();
+    }
+
+    private void askNotifications() {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != 0)
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
     }
@@ -123,6 +138,7 @@ public class MainActivity extends Activity {
         page.addView(list);
         page.addView(text(s.t("legend"), 13, DIM, false));
         page.addView(button(s.t("refresh"), v -> refresh()));
+        page.addView(button(s.t("notes_title"), v -> notes()));
 
         TextView h = text(s.t("alerts"), 18, FG, true);
         h.setPadding(0, dp(18), 0, dp(4));

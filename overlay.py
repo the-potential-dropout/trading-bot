@@ -29,6 +29,7 @@ from strategies import STRATEGIES, market_of
 
 TARGET_EXE = "moomoo.exe"
 MAX_STOCKS = 20
+NOTES = 1  # raise this when the caveats in i18n.py change, so everyone sees them again
 APP_ID = "the-potential-dropout.trading-bot"  # ties the window, its taskbar button and the shortcut together
 
 
@@ -299,7 +300,7 @@ def run_overlay(measure=0, script=None):
             # Alert when the tenth cross arrives. Unfinished bars can flicker, so stay quiet for half an hour after.
             if res["complete"] and not was_complete.get(sym) and now - last_fired.get((sym, "advice"), 0) >= 1800:
                 last_fired[(sym, "advice")] = now
-                add_log(T("advice_alert", s=sym))
+                add_log(T("advice_alert", s=sym) + T("remind"))
             was_complete[sym] = res["complete"]
             for name, way in res["signals"].items():
                 once = (sym, name, way, res["bar"])  # one alert per stock, event and day
@@ -454,6 +455,31 @@ def run_overlay(measure=0, script=None):
         subprocess.Popen(cmd + ["--paper", "60"], cwd=HERE, env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"},
                          creationflags=subprocess.CREATE_NO_WINDOW)
         add_log(T("paper_started"), alert=False)
+
+    # ---- the caveats of the advisory screen: shown on first use, and from a link after that
+    def show_notes(_=None):
+        if ui.get("notes") and ui["notes"].winfo_exists():
+            return ui["notes"].lift()
+        top = ui["notes"] = tk.Toplevel(root, bg=BG)
+        top.title(T("notes_title"))
+        top.attributes("-topmost", True)
+        top.resizable(False, False)
+        tk.Label(top, text=T("notes_title"), bg=BG, fg=AMBER, font=(UI, 13, "bold")).pack(anchor="w", padx=px(18), pady=(px(14), px(6)))
+        words = T("notes").replace(" ", "\u00a0") if prof()["lang"] == "zh" else T("notes")  # or Chinese lines break at the few spaces
+        tk.Label(top, text=words, bg=BG, fg=FG, font=(UI, 10), justify="left", wraplength=px(500)).pack(padx=px(18))
+
+        def understood():
+            prof()["notes_read"] = NOTES
+            save_config(cfg)
+            top.destroy()
+
+        ui["notes_ok"] = tk.Button(top, text=T("notes_ok"), command=understood, bg=UP, fg="#06210f", relief="flat",
+                                   font=(UI, 10, "bold"), padx=px(16), pady=px(4), cursor="hand2")
+        ui["notes_ok"].pack(pady=px(14))
+        top.update_idletasks()
+        w, h = top.winfo_reqwidth(), top.winfo_reqheight()
+        top.geometry(f"+{(root.winfo_screenwidth() - w) // 2}+{max(0, (root.winfo_screenheight() - h) // 2 - px(20))}")
+        top.focus_force()
 
     # ---- the watchlist
     found = []
@@ -663,6 +689,12 @@ def run_overlay(measure=0, script=None):
         if advice_only:  # nothing trades, so leave out the trading controls
             tk.Label(frame, text=T("legend"), bg=BG, fg=DIM, font=(UI, 7), anchor="w", justify="left",
                      wraplength=W - 2 * PAD).pack(fill="x", padx=PAD, pady=(px(4), 0))
+        if any(is_advice(it["symbol"]) for it in items):
+            link = tk.Label(frame, text=T("notes_title"), bg=BG, fg=AMBER, font=(UI, 8, "underline"), cursor="hand2", anchor="w")
+            link.pack(fill="x", padx=PAD)
+            link.bind("<Button-1>", show_notes)
+            if prof().get("notes_read", 0) < NOTES:
+                root.after(300, show_notes)
         else:
             ui["paper"] = tk.Label(frame, text="", bg=BG, fg=DIM, font=(UI, 8, "bold"), anchor="w")
             ui["paper"].pack(fill="x", padx=PAD, pady=(px(4), 0))

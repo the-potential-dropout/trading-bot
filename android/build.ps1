@@ -9,7 +9,7 @@ if (Test-Path $Work) { Remove-Item -Recurse -Force $Work }
 New-Item -ItemType Directory -Force "$Work\gen", "$Work\classes", "$Work\dex", "$PSScriptRoot\..\dist" | Out-Null
 Invoke-Tool "$tools\aapt2.exe" compile --dir "$PSScriptRoot\res" -o "$Work\res.zip"
 Invoke-Tool "$tools\aapt2.exe" link -I $platform --manifest "$PSScriptRoot\AndroidManifest.xml" --java "$Work\gen" -o "$Work\base.apk" `
-    --min-sdk-version 26 --target-sdk-version 34 --version-code 1 --version-name 1.1.0 "$Work\res.zip"
+    --min-sdk-version 26 --target-sdk-version 34 --version-code 2 --version-name 1.1.1 "$Work\res.zip"
 $src = @(Get-ChildItem -Recurse "$PSScriptRoot\src", "$Work\gen" -Filter *.java | ForEach-Object FullName)
 Invoke-Tool "$Jdk\bin\javac.exe" -nowarn '-Xlint:-options' -source 17 -target 17 -encoding UTF-8 -classpath $platform -d "$Work\classes" @src
 if ($TestOnly) { return }
