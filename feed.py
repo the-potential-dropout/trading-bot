@@ -20,6 +20,7 @@ from kernels import Session
 
 UA = {"User-Agent": "Mozilla/5.0"}
 YAHOO = "query1.finance.yahoo.com"
+TENCENT = "qt.gtimg.cn"
 STREAM = "streamer.finance.yahoo.com"
 CN_TZ = dt.timezone(dt.timedelta(hours=8))
 CN_POLL = 0.2           # seconds between requests to each source while Shanghai is open (it publishes about every 3 s)
@@ -114,7 +115,7 @@ def sina_quotes(http_, symbols):
     return out
 
 
-CN_SOURCES = {"sina": ("hq.sinajs.cn", sina_quotes), "tencent": ("qt.gtimg.cn", tencent_quotes)}
+CN_SOURCES = {"sina": ("hq.sinajs.cn", sina_quotes), "tencent": (TENCENT, tencent_quotes)}
 
 
 def cn_minutes(http_, symbol):
@@ -283,6 +284,8 @@ class Feed:
         while not self.stop:
             try:
                 for (sym, price, ts), got in stream_ticks(symbols):
+                    if self.stop:
+                        return
                     wait = 0.5
                     # Outside regular hours the stream carries overnight trades; those are not the session price.
                     if sym in self.data and price and self.is_open(sym):

@@ -12,7 +12,7 @@ simulated ledger.
 ## What it does
 
 - Docks a panel on the moomoo window, follows it, and hides when moomoo is minimised.
-- Watches AAPL, MSFT, the S&P 500 and Kweichow Moutai (600519.SS) by default. Edit `config.json` to change the list.
+- Watches AAPL, MSFT, the S&P 500 and Kweichow Moutai (600519.SS) by default. Type a code in the panel (AAPL, 600519, 00700) to add a stock, or click its ✕ to remove it.
 - **Profiles:** each person keeps their own language and their own strategy per market (US, China).
 - **English and 简体中文**, switchable from the panel.
 - Alerts: price levels you set, 5-minute moves, RSI extremes, VWAP crosses, 1-minute spikes, large day moves.
@@ -23,7 +23,9 @@ simulated ledger.
 
 ## Run it
 
-**Easiest:** download [TradingBot.exe](https://github.com/the-potential-dropout/trading-bot/releases/latest/download/TradingBot.exe) and double-click it. No Python needed.
+**Android:** [TradingBot.apk](https://github.com/the-potential-dropout/trading-bot/releases/latest/download/TradingBot.apk), Android 8 or newer. It is the golden-cross advisory with notifications, without paper trading.
+
+**Windows, easiest:** download [TradingBot.exe](https://github.com/the-potential-dropout/trading-bot/releases/latest/download/TradingBot.exe) and double-click it. No Python needed.
 It is not code-signed, so Windows may warn you first. `build.ps1` builds the same app from this source.
 
 From source it needs Windows and Python 3.10+. No packages to install.
@@ -47,6 +49,8 @@ python beat_index.py           # strategy 6 on untouched history
 python losses.py               # ways to cut losses, compared
 python test_kernels.py         # correctness and speed of the streaming kernels
 python test_advisor.py --live  # advisory indicators, bars and a second data source
+python test_lookup.py --live    # stock code lookup
+python test_android.py          # Android maths against the Python version (needs a JDK)
 python test_taxes.py           # tax estimate against the published table
 ```
 
@@ -71,6 +75,18 @@ readings can differ slightly from moomoo's if your chart uses other settings.
 On 10 stocks since about 2019, new month + week + day signals were followed by +1.96% on average over 20 trading days, against
 +1.59% from any day. That difference is small next to the 8.7% spread of outcomes, so treat it as information, not an edge.
 The 60- and 30-minute parts could not be tested that far back.
+
+Other daily-chart alerts can be switched on under **Alerts**. All start off: MACD cross, KDJ cross, 5/20 and 50/200 moving
+average crosses, RSI(14) beyond 70/30, Bollinger (20, 2) breakout, twice the usual volume, and one-year highs and lows. None of
+these were tested for profit.
+
+If a data source fails, another takes over: Yahoo has two servers, and Tencent is backed up by Yahoo plus Sina. Hong Kong prices
+are about 15 minutes late, and Hong Kong stocks are never paper-traded.
+
+### Android app
+
+`android/` is a small native app with no libraries. `android/build.ps1` builds it with the Android SDK tools and signs it with a key
+kept outside this repository. `test_android.py` checks that its maths matches `advisor.py` on real price bars.
 
 **Costs are part of the strategy** (`costs.py`): buys fill at the ask, sells at the bid, and every order pays commission,
 platform fee and sell-side taxes, including per-order minimums. A buy is skipped when its round-trip cost is more than 10%

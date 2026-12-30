@@ -65,7 +65,72 @@ def advise(frames):
         cells["KDJ", name] = crossing(*kdj(bars)) if ok else None
         cells["MACD", name] = crossing(*macd(bars)) if ok else None
     golden = sum(1 for c in cells.values() if c and c["golden"])
-    return {"cells": cells, "golden": golden, "complete": golden == len(cells)}
+    day = frames.get("day") or []
+    return {"cells": cells, "golden": golden, "complete": golden == len(cells),
+            "signals": signals(day), "bar": day[-1][0] if day else 0}
+
+
+# Extra alerts a person can switch on. All are off by default and look at the daily chart.
+EXTRA = ("macd", "kdj", "ma_short", "ma_long", "rsi", "boll", "volume", "year")
+
+
+def rsi(closes, n=14):
+    """Wilder's RSI, one value per close (None until there are n changes)."""
+    out, up, down = [None] * len(closes), 0.0, 0.0
+    for i in range(1, len(closes)):
+        d = closes[i] - closes[i - 1]
+        w = i if i <= n else n
+        up += (max(d, 0.0) - up) / w
+        down += (max(-d, 0.0) - down) / w
+        if i >= n:
+            out[i] = 100 * up / (up + down) if up + down else 50.0
+    return out
+
+
+def signals(day):
+    """{alert: +1 or -1} for what happened between the previous daily bar and the newest one."""
+    c, out = [b[4] for b in day], {}
+
+    def flip(name, before, now):
+        if before != now:
+            out[name] = 1 if now else -1
+
+    def mean(n, back):
+        end = len(c) - back
+        return sum(c[end - n:end]) / n
+
+    if len(day) > MIN_BARS:
+        for name, (fast, slow) in (("macd", macd(day)), ("kdj", kdj(day))):
+            flip(name, fast[-2] > slow[-2], fast[-1] > slow[-1])
+        r = rsi(c)
+        if r[-2] < 70 <= r[-1]:
+            out["rsi"] = 1
+        elif r[-2] > 30 >= r[-1]:
+            out["rsi"] = -1
+
+        def band(back):  # distance from the 20-day average in standard deviations
+            m = mean(20, back)
+            sd = (sum((x - m) ** 2 for x in c[len(c) - back - 20:len(c) - back]) / 20) ** 0.5
+            return (c[-1 - back] - m) / sd if sd else 0.0
+
+        a, b = band(1), band(0)
+        if a <= 2 < b:
+            out["boll"] = 1
+        elif a >= -2 > b:
+            out["boll"] = -1
+        usual = sum(x[5] for x in day[-21:-1]) / 20
+        if usual and day[-1][5] >= 2 * usual:
+            out["volume"] = 1
+    for name, fast, slow in (("ma_short", 5, 20), ("ma_long", 50, 200)):
+        if len(c) > slow:
+            flip(name, mean(fast, 1) > mean(slow, 1), mean(fast, 0) > mean(slow, 0))
+    if len(day) > 250:
+        past = day[-251:-1]
+        if c[-1] > max(x[2] for x in past):
+            out["year"] = 1
+        elif c[-1] < min(x[3] for x in past):
+            out["year"] = -1
+    return out
 
 
 # -------------------------------------------------------------------- bars
@@ -93,19 +158,43 @@ def scale(bars, factor):
     return [(t, o * f, h * f, l * f, c * f, v) for t, o, h, l, c, v in bars for f in (factor(t),)]
 
 
-def frames_from(daily, half, tz):
-    """All five charts from daily bars and 30-minute bars. Today's daily bar is built from the 30-minute ones."""
+def hong_kong(half, tz):
+    """Drop Yahoo's empty lunch bars and fold the closing auction into the last half hour."""
+    out = []
+    for b in half:
+        t = dt.datetime.fromtimestamp(b[0], tz)
+        m = t.hour * 60 + t.minute
+        if 720 <= m < 780:
+            continue
+        if m >= 960 and out:
+            t0, o, h, l, _, v = out[-1]
+            out[-1] = (t0, o, max(h, b[2]), min(l, b[3]), b[4], v + b[5])
+        else:
+            out.append(b)
+    return out
+
+
+def frames_from(daily, half, tz, lunch=0):
+    """All five charts from daily bars and 30-minute bars. Today's daily bar is built from the 30-minute ones.
+
+    lunch is the length of the midday break in seconds. An hour is 60 minutes of trading, so bars can span it.
+    """
     date = _date(tz)
     first = {}
     for b in half:
         first.setdefault(date(b[0]), b[0])
     today = date(half[-1][0])
+
+    def hour(t):
+        since = t - first[date(t)]
+        return date(t), int(since - lunch if since >= 12600 else since) // 3600
+
     day = [b for b in daily if date(b[0]) < today] + merge([b for b in half if date(b[0]) == today], date)
     return {
         "month": merge(day, lambda t: (date(t).year, date(t).month)),
         "week": merge(day, lambda t: date(t).isocalendar()[:2]),
         "day": day,
-        "60m": merge(half, lambda t: (date(t), int(t - first[date(t)]) // 3600)),
+        "60m": merge(half, hour),
         "30m": half,
     }
 
@@ -124,22 +213,37 @@ def _yahoo(http_, symbol, interval, rng):
     return r["meta"], rows
 
 
+def dividend_adjusted(rows):
+    return [(t, o * a / c, h * a / c, l * a / c, a, v) for t, o, h, l, c, v, a in rows]
+
+
 class YahooBars:
     """US and other non-China symbols."""
 
     def __init__(self):
-        self.http, self.daily = Http(YAHOO), {}
+        self.hosts, self.daily = [Http(YAHOO), Http("query2.finance.yahoo.com")], {}
 
-    def frames(self, symbol):
+    def _get(self, *what):
+        try:
+            return _yahoo(self.hosts[0], *what)
+        except OSError:
+            self.hosts.reverse()  # the other server answers first from now on
+            return _yahoo(self.hosts[0], *what)
+
+    def adjusted(self, symbol):
+        """Ten years of raw rows, fetched at most once an hour."""
         now = time.time()
         if now - self.daily.get(symbol, (0,))[0] > 3600:
-            self.daily[symbol] = (now, _yahoo(self.http, symbol, "1d", "10y")[1])
-        rows = self.daily[symbol][1]
-        meta, half = _yahoo(self.http, symbol, "30m", "60d")
+            self.daily[symbol] = (now, self._get(symbol, "1d", "10y")[1])
+        return self.daily[symbol][1]
+
+    def frames(self, symbol):
+        rows = self.adjusted(symbol)
+        meta, half = self._get(symbol, "30m", "60d")
         tz = dt.timezone(dt.timedelta(seconds=meta["gmtoffset"]))
         date = _date(tz)
         factor = {date(r[0]): r[6] / r[4] for r in rows}
-        daily = [(t, o * a / c, h * a / c, l * a / c, a, v) for t, o, h, l, c, v, a in rows]
+        daily = dividend_adjusted(rows)
         half = [r[:6] for r in half]
         # Yahoo ends the list with a marker at the last trade time; fold it into the bar it belongs to.
         if len(half) > 1:
@@ -149,13 +253,20 @@ class YahooBars:
             if date(t) == date(t0) and (t - t0 < 1800 or t >= end):
                 _, o0, h0, l0, _, v0 = half[-2]
                 half[-2:] = [(t0, o0, max(h0, h), min(l0, l), c, v0 + v)]
-        return frames_from(daily, scale(half, lambda t: factor.get(date(t), 1.0)), tz)
+        hk = symbol.endswith(".HK")
+        if hk:
+            half = hong_kong(half, tz)
+        return frames_from(daily, scale(half, lambda t: factor.get(date(t), 1.0)), tz, 3600 if hk else 0)
 
 
 class TencentBars:
-    """Shanghai and Shenzhen. Yahoo's intraday bars for these have gaps, so all five charts come from Tencent."""
+    """Shanghai and Shenzhen. Yahoo's intraday bars for these have gaps, so all five charts come from Tencent.
 
-    def __init__(self):
+    If Tencent fails, the daily bars come from Yahoo and the 30-minute ones from Sina.
+    """
+
+    def __init__(self, yahoo=None):
+        self.yahoo, self.sina = yahoo or YahooBars(), Http("quotes.sina.cn")
         self.long, self.short = Http("web.ifzq.gtimg.cn"), Http("ifzq.gtimg.cn")
 
     @staticmethod
@@ -164,6 +275,21 @@ class TencentBars:
                  float(r[1]), float(r[3]), float(r[4]), float(r[2]), float(r[5])) for r in rows]
 
     def frames(self, symbol):
+        try:
+            return self.tencent(symbol)
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            return self.backup(symbol)
+
+    def backup(self, symbol):
+        rows, date = self.yahoo.adjusted(symbol), _date(CN_TZ)
+        factor = {date(r[0]): r[6] / r[4] for r in rows}
+        got = json.loads(self.sina.get("/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
+                                       f"?symbol={cn_code(symbol)}&scale=30&ma=no&datalen=320"))
+        half = [(dt.datetime.strptime(r["day"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=CN_TZ).timestamp(),
+                 float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]), float(r["volume"])) for r in got]
+        return frames_from(dividend_adjusted(rows), scale(half, lambda t: factor.get(date(t), 1.0)), CN_TZ, 5400)
+
+    def tencent(self, symbol):
         code, out, date = cn_code(symbol), {}, _date(CN_TZ)
         for name in ("month", "week", "day"):
             d = json.loads(self.long.get(f"/appstock/app/fqkline/get?param={code},{name},,,320,qfq"))["data"][code]
@@ -192,7 +318,8 @@ class Advisor:
     def __init__(self, wanted, is_open, on_update):
         self.wanted, self.is_open, self.on_update = wanted, is_open, on_update
         self.results, self.stop, self.wake = {}, False, threading.Event()
-        self.sources = {True: TencentBars(), False: YahooBars()}
+        yahoo = YahooBars()
+        self.sources = {True: TencentBars(yahoo), False: yahoo}
         self._tried = {}
 
     def start(self):

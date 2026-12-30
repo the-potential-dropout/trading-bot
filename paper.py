@@ -45,6 +45,13 @@ def first_run():
             f.write(text.replace('"active_profile": "sheng"', '"active_profile": "dad"'))
 
 
+def tradable(symbol):
+    """The ledger knows US and mainland China shares. Indexes and other markets are watch-only."""
+    if is_cn(symbol):
+        return not symbol.startswith("000") or symbol.endswith(".SZ") and not symbol.startswith("399")
+    return "." not in symbol and not symbol.startswith("^")
+
+
 def load_config():
     with open(CONFIG_PATH, encoding="utf-8") as f:
         return json.load(f)
@@ -162,7 +169,7 @@ def run_paper(minutes, alloc_usd=25_000.0):
         sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
     cfg, cfg_time = load_config(), os.path.getmtime(CONFIG_PATH)
     syms = [TRADED_AS.get(it["symbol"], it["symbol"]) for it in cfg["watchlist"]]
-    syms = [s for s in dict.fromkeys(syms) if not s.startswith("^")]
+    syms = [s for s in dict.fromkeys(syms) if tradable(s)]
     http_ = Http(YAHOO)
     fx = {"USD": 1.0, "CNY": yahoo_chart(http_, "CNY=X")[0]["regularMarketPrice"]}
     cad, ledgers = yahoo_chart(http_, "CAD=X")[0]["regularMarketPrice"], new_ledgers()

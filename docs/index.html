@@ -18,7 +18,7 @@
   pre { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; overflow-x: auto; font-size: 14px; }
   .warn { border: 1px solid var(--warn); background: rgba(245,166,35,.08); border-radius: 8px; padding: 14px 16px; margin: 0 0 24px; }
   .warn strong { color: var(--warn); }
-  .btn { display:inline-block; background: var(--up); color:#06210f; font-weight:600; text-decoration:none; padding: 12px 20px; border-radius: 8px; margin-right: 10px; }
+  .btn { display:inline-block; margin-bottom: 10px; background: var(--up); color:#06210f; font-weight:600; text-decoration:none; padding: 12px 20px; border-radius: 8px; margin-right: 10px; }
   .btn.alt { background: transparent; color: var(--fg); border: 1px solid var(--line); }
   ul { padding-left: 20px; }
   li { margin: 6px 0; }
@@ -30,7 +30,7 @@
 <body>
 <main>
   <h1>trading-bot</h1>
-  <p class="lead">An always-on-top panel for the moomoo desktop app on Windows: a watchlist, intraday analysis, alerts and simulated paper trading.</p>
+  <p class="lead">An always-on-top panel for the moomoo desktop app on Windows, and a golden-cross alert app for Android phones.</p>
 
   <div class="warn">
     <strong>Personal use only.</strong> This is a personal project built for the author's own use.
@@ -40,36 +40,49 @@
 
   <p>
     <a class="btn" href="https://github.com/the-potential-dropout/trading-bot/releases/latest/download/TradingBot.exe">Download for Windows · 下载 Windows 版</a>
+    <a class="btn" href="https://github.com/the-potential-dropout/trading-bot/releases/latest/download/TradingBot.apk">Download for Android · 下载安卓版</a>
     <a class="btn alt" href="https://github.com/the-potential-dropout/trading-bot">Source on GitHub</a>
   </p>
 
-  <h2 lang="zh-CN">安装方法（简体中文）</h2>
+  <h2 lang="zh-CN">安卓手机安装方法（简体中文）</h2>
   <ol lang="zh-CN">
-    <li>点击上方绿色按钮，下载 <code>TradingBot.exe</code>。无需安装其他软件。</li>
+    <li>用手机打开本页，点击“下载安卓版”，下载 <code>TradingBot.apk</code>。</li>
+    <li>打开下载的文件。如果手机提示不允许安装未知应用，请点“设置”，允许当前浏览器安装，然后返回继续。如果 Google Play 保护机制提示未知开发者，确认文件来自本页面后，选择仍然安装。</li>
+    <li>打开“金叉提示”，点“允许”接收通知。</li>
+    <li>在“提醒设置”中点“允许后台运行”，再点“发送测试通知”，确认能收到通知。小米、华为、OPPO、vivo 等手机还需要在系统设置里允许本应用自启动，并把电池策略设为不限制。</li>
+    <li>输入股票代码（如 600519、00700、AAPL）即可添加，长按股票可移除。其他指标的提醒默认关闭，可在“提醒设置”中打开。</li>
+  </ol>
+
+  <h2 lang="zh-CN">Windows 电脑安装方法（简体中文）</h2>
+  <ol lang="zh-CN">
+    <li>点击“下载 Windows 版”，下载 <code>TradingBot.exe</code>。无需安装其他软件。</li>
     <li>双击打开。如果 Windows 显示“Windows 已保护你的电脑”，这是因为本程序没有购买数字签名。确认文件来自本页面后，点击“更多信息”，再点“仍要运行”。</li>
     <li>在“Profile / 用户”中选择 <strong>Dad / 爸爸</strong>，界面会变成中文，并显示月线、周线、日线、60分、30分的 KDJ 与 MACD 金叉。</li>
+    <li>在输入框中输入股票代码并点“添加”。点股票右侧的 ✕ 可移除。</li>
     <li>先打开 moomoo，悬浮窗会自动贴在 moomoo 窗口上。想固定到任务栏，请右键点击任务栏上的绿色箭头图标，选择“固定到任务栏”。</li>
   </ol>
-  <p lang="zh-CN">本程序只提供参考信息，不会下单，也不需要您的 moomoo 账号或密码。</p>
+  <p lang="zh-CN">两个版本都只提供参考信息，不会下单，也不需要您的 moomoo 账号或密码。行情来自公开网络，不是从 moomoo 读取，因此不会自动同步 moomoo 的自选股。</p>
 
   <h2>Install</h2>
-  <ol>
-    <li>Download <code>TradingBot.exe</code> with the green button. Nothing else is needed.</li>
-    <li>Double-click it. Windows may say "Windows protected your PC" because the file has no paid code signature. If you got it from this page and trust it, choose <strong>More info</strong>, then <strong>Run anyway</strong>.</li>
-    <li>Pick a profile at the top of the panel. <strong>Dad / 爸爸</strong> is the Chinese advisory screen.</li>
-  </ol>
-  <p>It never asks for a moomoo login and places no orders. Settings are kept in <code>%LOCALAPPDATA%\Trading Bot</code>. To remove it, delete that folder and the exe.
-  Each <a href="https://github.com/the-potential-dropout/trading-bot/releases/latest">release</a> lists the file's SHA-256 checksum.</p>
+  <ul>
+    <li><strong>Android 8 or newer:</strong> open this page on the phone, download <code>TradingBot.apk</code>, open it and allow your browser to install apps when asked. Then allow notifications, tap "Let it run in the background" and send yourself a test notification. Some phone brands also need auto-start allowed in their settings.</li>
+    <li><strong>Windows:</strong> download <code>TradingBot.exe</code> and double-click it. Windows may say "Windows protected your PC" because the file has no paid code signature. If you got it from this page and trust it, choose <strong>More info</strong>, then <strong>Run anyway</strong>. <strong>Dad / 爸爸</strong> under Profile is the Chinese advisory screen.</li>
+  </ul>
+  <p>Neither asks for a moomoo login or places orders. They read public market data, not the moomoo app, so they do not sync its watchlist.
+  Windows settings are kept in <code>%LOCALAPPDATA%\Trading Bot</code>; to remove the app, delete that folder and the exe.
+  Each <a href="https://github.com/the-potential-dropout/trading-bot/releases/latest">release</a> lists SHA-256 checksums.</p>
 
   <h2>What it does</h2>
   <ul>
     <li>Docks on the moomoo window, follows it, and hides when moomoo is minimised.</li>
-    <li>Watches AAPL, MSFT, the S&amp;P 500 and Kweichow Moutai (600519.SS) by default; the list is a JSON file you can edit.</li>
+    <li>Watches AAPL, MSFT, the S&amp;P 500 and Kweichow Moutai (600519.SS) by default; type a US, Hong Kong, Shanghai or Shenzhen code to add more.</li>
     <li>Shows price, day change, a sparkline, RSI, VWAP position and 5-minute momentum for each symbol.</li>
     <li>Profiles: each person keeps their own language (English or 简体中文) and their own strategy per market.</li>
     <li>Alerts on price levels, fast moves, RSI extremes, VWAP crosses and spikes.</li>
     <li>Dry-run click: shows where it would click in moomoo. It sends no mouse or keyboard input.</li>
     <li>Advisory screen: KDJ and MACD golden crosses on the month, week, day, 60- and 30-minute charts. Information only.</li>
+    <li>Optional alerts, off until you switch them on: MACD, KDJ, moving averages, RSI, Bollinger bands, volume and one-year highs and lows.</li>
+    <li>Android: the advisory screen with phone notifications, checked in the background about every 5 minutes in market hours. Battery saving can delay this. No paper trading on the phone.</li>
     <li>Estimated Quebec and federal tax on paper P&amp;L. An estimate, not tax advice.</li>
     <li>Paper trading: runs the selected strategies on a simulated ledger, with fees, taxes and the bid/ask spread. It places no orders anywhere.</li>
   </ul>

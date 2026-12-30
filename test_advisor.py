@@ -54,15 +54,43 @@ def offline():
     assert len(f["60m"]) == 14 and f["60m"][6][5] == 5 and f["60m"][0][5] == 10
     assert len(f["day"]) == 3 and f["day"][-1][1:] == (10, 23, 9, 11.2, 65)
     assert len(f["week"]) == 2 and len(f["month"]) == 1
+    # Extra alerts: each one fires on its event and only there.
+    flat = [(i * 86400, 100 + i % 2, 101 + i % 2, 99 + i % 2, 100 + i % 2, 1000) for i in range(300)]
+    assert "volume" not in a.signals(flat) and "year" not in a.signals(flat) and "boll" not in a.signals(flat)
+    jump = flat + [(300 * 86400, 100, 131, 100, 130, 2000)]
+    got = a.signals(jump)
+    assert got["year"] == 1 and got["boll"] == 1 and got["volume"] == 1 and got["rsi"] == 1, got
+    drop = a.signals(flat + [(300 * 86400, 100, 101, 69, 70, 1999)])
+    assert drop["year"] == -1 and drop["boll"] == -1 and drop["rsi"] == -1 and "volume" not in drop, drop
+    c = [b[4] for b in bars]
+    for end in range(40, 300):
+        got, m = a.signals(bars[:end]), lambda n, k: sum(c[k - n:k]) / n
+        was, now = m(5, end - 1) > m(20, end - 1), m(5, end) > m(20, end)
+        assert got.get("ma_short", 0) == now - was
+        x = [a.crossing(*f(bars[:end])) for f in (a.macd, a.kdj)]
+        assert [got.get(n, 0) for n in ("macd", "kdj")] == [0 if q["age"] else 1 if q["golden"] else -1 for q in x]
+    ups, downs = [max(c[i] - c[i - 1], 0) for i in range(1, 60)], [max(c[i - 1] - c[i], 0) for i in range(1, 60)]
+    au, ad = sum(ups[:14]) / 14, sum(downs[:14]) / 14
+    for u, d in zip(ups[14:], downs[14:]):
+        au, ad = (au * 13 + u) / 14, (ad * 13 + d) / 14
+    assert abs(a.rsi(c[:60])[-1] - (100 - 100 / (1 + au / ad))) < 1e-9
+
+    # Hong Kong: 11 half hours around lunch make 6 hourly bars, and the closing auction joins the last one.
+    hk = dt.timezone(dt.timedelta(hours=8))
+    t0 = dt.datetime(2026, 12, 29, 9, 30, tzinfo=hk).timestamp()
+    half = a.hong_kong([(t0 + i * 1800, 1, 2, 1, 1, 1) for i in range(14)], hk)
+    f = a.frames_from([], half, hk, 3600)
+    assert len(half) == 11 and [b[5] for b in f["60m"]] == [2, 2, 2, 2, 2, 2], f["60m"]
     print("offline checks passed")
 
 
 def live():
-    y, t = a.YahooBars(), a.TencentBars()
-    for sym, src, per_day in (("AAPL", y, (7, 13)), ("MSFT", y, (7, 13)), ("^GSPC", y, (7, 13)), ("600519.SS", t, (4, 8))):
+    y = a.YahooBars()
+    t = a.TencentBars(y)
+    for sym, src, per_day in (("AAPL", y, (7, 13)), ("MSFT", y, (7, 13)), ("^GSPC", y, (7, 13)), ("0700.HK", y, (6, 11)), ("600519.SS", t, (4, 8))):
         f = src.frames(sym)
         r = a.advise(f)
-        tz = a.CN_TZ if src is t else dt.timezone(dt.timedelta(hours=-5))
+        tz = a.CN_TZ if src is t or sym.endswith("HK") else dt.timezone(dt.timedelta(hours=-5))
         stamp = lambda b: dt.datetime.fromtimestamp(b[0], tz).strftime("%m-%d %H:%M")
         for name, want in zip(("60m", "30m"), per_day):
             days = {}
@@ -79,7 +107,7 @@ def live():
             print("   ", ind, " ".join(f"{n}:{'gold' if c['golden'] else 'dead'}{c['age']}{'^' if c['rising'] else 'v'}"
                                         for n in a.FRAMES for c in (r["cells"][ind, n],)))
     # Second opinion on Moutai: daily bars from Yahoo, dividend-adjusted by Yahoo, grouped here.
-    rows = a._yahoo(y.http, "600519.SS", "1d", "10y")[1]
+    rows = a._yahoo(y.hosts[0], "600519.SS", "1d", "10y")[1]
     daily = [(q[0], *(v * q[6] / q[4] for v in q[1:5]), q[5]) for q in rows]
     date = a._date(a.CN_TZ)
     for name, key in (("day", date), ("week", lambda s: date(s).isocalendar()[:2]), ("month", lambda s: (date(s).year, date(s).month))):
@@ -87,6 +115,12 @@ def live():
         ours = f[name]
         print(f"    {name}: Tencent K/D {a.kdj(ours)[0][-1]:.1f}/{a.kdj(ours)[1][-1]:.1f} DIF/DEA {a.macd(ours)[0][-1]:.2f}/{a.macd(ours)[1][-1]:.2f}"
               f" | Yahoo {a.kdj(b)[0][-1]:.1f}/{a.kdj(b)[1][-1]:.1f} {a.macd(b)[0][-1]:.2f}/{a.macd(b)[1][-1]:.2f}")
+    # The backup sources must tell the same story as Tencent.
+    main, spare = a.advise(f), t.backup("600519.SS")
+    other = a.advise(spare)
+    same = sum(1 for k in main["cells"] if other["cells"][k] and main["cells"][k]["golden"] == other["cells"][k]["golden"])
+    print("    backup sources agree on", same, "of 10;  last 60m bars", [round(b[4], 2) for b in spare["60m"][-3:]], [round(b[4], 2) for b in f["60m"][-3:]])
+    assert same >= 9
 
 
 if __name__ == "__main__":

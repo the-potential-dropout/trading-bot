@@ -19,14 +19,16 @@ import sys
 import threading
 import time
 
-from advisor import FRAMES, Advisor
+from advisor import EXTRA, FRAMES, Advisor
 from analysis import analyze, evaluate_alerts
 from feed import CN_SOURCES, YAHOO, Feed, Http, is_cn, yahoo_chart
 from i18n import tr
+from lookup import Unknown, find
 from paper import CONFIG_PATH, FROZEN, HERE, PAPER_STATE, PROGRAM, first_run, load_config, run_paper
 from strategies import STRATEGIES, market_of
 
 TARGET_EXE = "moomoo.exe"
+MAX_STOCKS = 20
 APP_ID = "the-potential-dropout.trading-bot"  # ties the window, its taskbar button and the shortcut together
 
 
@@ -163,7 +165,15 @@ def run_overlay(measure=0, script=None):
             except (tk.TclError, RuntimeError):
                 pass  # window is closing
 
-    feed = Feed([it["symbol"] for it in items], on_update)
+    def new_feed(old=None):
+        """A feed for the current list. Threads of the old one wind down by themselves; its late quotes are ignored."""
+        f = Feed([it["symbol"] for it in items], lambda s, t: on_update(s, t) if f is feed else None)
+        for s in f.symbols:
+            if old and s in old.data:
+                f.data[s].update({k: old.data[s][k] for k in ("price", "prev_close", "currency", "ts", "volume", "period")})
+        return f
+
+    feed = new_feed()
 
     # ---- dad's advice arrives from its own thread
     def is_advice(sym):
@@ -178,7 +188,8 @@ def run_overlay(measure=0, script=None):
             pass
 
     advised, alock, was_complete = set(), threading.Lock(), {}
-    advisor = Advisor(lambda: [it["symbol"] for it in items if is_advice(it["symbol"])], feed.is_open, on_advice)
+    advisor = Advisor(lambda: [it["symbol"] for it in list(items) if is_advice(it["symbol"])],
+                      lambda s: s in feed.data and feed.is_open(s), on_advice)
 
     def flash(n=6):
         root.configure(bg=AMBER if n % 2 == 0 else "#ffffff")
@@ -211,7 +222,13 @@ def run_overlay(measure=0, script=None):
     def fmt(v, spec):
         return format(v, spec) if v is not None else "--"
 
+    def tag_of(d):
+        age = time.time() - d["ts"]
+        return T("closed") if not d["open_now"] else T("live") if age < 90 else T("delayed", m=int(age // 60))
+
     def refresh(sym, received=None):
+        if sym not in ui["rows"]:
+            return  # just removed
         d, row = feed.view(sym), ui["rows"][sym]
         if d["price"] is None:
             if d["error"] and "cells" not in row:
@@ -226,14 +243,15 @@ def run_overlay(measure=0, script=None):
             painted.append((time.perf_counter() - received) * 1000)
         if "spark" in row:
             draw_spark(row["spark"], [b[4] for b in d["bars"]], d["prev_close"], color)
-        age = time.time() - d["ts"]
-        tag = T("closed") if not d["open_now"] else T("live") if age < 90 else T("delayed", m=int(age // 60))
+        tag = tag_of(d)
         vw = "--" if st["vwap"] is None else T("above" if d["price"] >= st["vwap"] else "below")
         if "cells" not in row:
             row["info"].config(fg=DIM, text=(f"{T(st['signal'])}  RSI {fmt(st['rsi'], '.0f')}  VWAP {vw}  "
                                              f"5m {fmt(st['mom5'], '+.2f')}%  {d['currency']}  {tag}"))
         if d["open_now"]:
             for key, vals in evaluate_alerts(row["item"], stats.get(sym), st, rules):
+                if "cells" in row and key not in ("price_above", "price_below"):
+                    continue  # the advisory screen alerts only on what was switched on
                 now = time.time()
                 if now - last_fired.get((sym, key), 0) >= rules["cooldown_seconds"]:
                     last_fired[(sym, key)] = now
@@ -241,8 +259,8 @@ def run_overlay(measure=0, script=None):
         stats[sym] = st
 
     def show_advice(sym):
-        row, res = ui["rows"][sym], advisor.results.get(sym)
-        if "cells" not in row:
+        row, res = ui["rows"].get(sym), advisor.results.get(sym)
+        if not row or "cells" not in row:
             return
         if res is None:
             return row["info"].config(text=T("advice_wait"), fg=DIM)
@@ -265,8 +283,7 @@ def run_overlay(measure=0, script=None):
                        if not (res["cells"][i, f] and res["cells"][i, f]["golden"])]
             if len(missing) <= 3:
                 text += "  " + T("advice_missing", m=", ".join(missing))
-        tag = T("live") if feed.is_open(sym) else T("closed")
-        row["info"].config(text=f"{text}  {tag}  {time.strftime('%H:%M', time.localtime(res['at']))}",
+        row["info"].config(text=f"{text}  {tag_of(feed.view(sym))}  {time.strftime('%H:%M', time.localtime(res['at']))}",
                            fg=AMBER if res["complete"] else FG)
 
     def on_new_advice(_=None):
@@ -275,8 +292,8 @@ def run_overlay(measure=0, script=None):
             advised.clear()
         for sym in todo:
             show_advice(sym)
-            res = advisor.results[sym]
-            if res["error"] or not is_advice(sym):
+            res = advisor.results.get(sym)
+            if not res or res["error"] or not is_advice(sym):
                 continue
             now = time.time()
             # Alert when the tenth cross arrives. Unfinished bars can flicker, so stay quiet for half an hour after.
@@ -284,6 +301,11 @@ def run_overlay(measure=0, script=None):
                 last_fired[(sym, "advice")] = now
                 add_log(T("advice_alert", s=sym))
             was_complete[sym] = res["complete"]
+            for name, way in res["signals"].items():
+                once = (sym, name, way, res["bar"])  # one alert per stock, event and day
+                if prof().get("extra_alerts", {}).get(name) and once not in last_fired:
+                    last_fired[once] = now
+                    add_log(f"{sym}: " + T(name + ("+" if way > 0 else "-")))
 
     root.bind("<<Advice>>", on_new_advice)
 
@@ -433,11 +455,78 @@ def run_overlay(measure=0, script=None):
                          creationflags=subprocess.CREATE_NO_WINDOW)
         add_log(T("paper_started"), alert=False)
 
+    # ---- the watchlist
+    found = []
+
+    def list_changed():
+        nonlocal feed
+        save_config(cfg)
+        old, feed = feed, None
+        old.stop = True
+        feed = new_feed(old)
+        build()
+        feed.start()
+
+    def say(key, **kw):
+        ui["add_note"].config(text=T(key, **kw), fg=DIM)
+
+    def add_stock(_=None):
+        text = ui["add"].get().strip()
+        if not text or text == T("add_hint"):
+            return say("add_format")
+        if len(items) >= MAX_STOCKS:
+            return say("add_full", n=MAX_STOCKS)
+        say("add_busy", s=text)
+
+        def work():
+            try:
+                found.append((text, find(text), None))
+            except Unknown as e:
+                found.append((text, None, str(e)))
+            except Exception:
+                found.append((text, None, "add_failed"))
+            try:
+                root.event_generate("<<Found>>", when="tail")
+            except (tk.TclError, RuntimeError):
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_found(_=None):
+        while found:
+            text, item, problem = found.pop(0)
+            if problem:
+                say(problem, s=text)
+            elif any(it["symbol"] == item["symbol"] for it in items):
+                say("add_have", s=item["symbol"])
+            else:
+                items.append(item)
+                list_changed()
+                ui["list"].yview_moveto(1)
+                say("add_done", s=item["symbol"], n=item["label_zh"] if prof()["lang"] == "zh" else item["label"])
+
+    root.bind("<<Found>>", on_found)
+
+    def remove_stock(sym):
+        if len(items) == 1:
+            return say("add_last")
+        items[:] = [it for it in items if it["symbol"] != sym]
+        for d in (advisor.results, advisor._tried, stats, was_complete):
+            d.pop(sym, None)
+        list_changed()
+        say("add_removed", s=sym)
+
     # ---- menus and layout
     def set_profile(key):
         cfg["active_profile"] = key
         save_config(cfg)
         build()
+
+    def set_extra(name):
+        prof().setdefault("extra_alerts", {})[name] = ui["extra"][name].get()
+        save_config(cfg)
+        for s in list(advisor.results):
+            on_advice(s)  # something that happened today should show at once
 
     def set_lang(lang):
         prof()["lang"] = lang
@@ -485,7 +574,17 @@ def run_overlay(measure=0, script=None):
         menu(bar, prof()["label"], [(k, p["label"]) for k, p in cfg["profiles"].items()], set_profile).pack(side="left", padx=px(6))
         menu(bar, "中文" if prof()["lang"] == "zh" else "English", [("en", "English"), ("zh", "中文")], set_lang).pack(side="right")
         names = [(k, T("strat_" + k)) for k in STRATEGIES]
-        for mk in sorted({market_of(it["symbol"]) for it in items}, reverse=True):
+        extra = tk.Menubutton(bar, text=T("extra") + "  ▾", bg="#232831", fg=FG, activebackground="#2f3641", activeforeground=FG,
+                              relief="flat", font=(UI, 8), padx=px(6), pady=px(2), cursor="hand2")
+        picks = tk.Menu(extra, tearoff=0, bg="#232831", fg=FG, activebackground="#3a4352", activeforeground=FG, selectcolor=UP, font=(UI, 9))
+        ui["extra"] = {}
+        for name in EXTRA:
+            v = ui["extra"][name] = tk.BooleanVar(root, prof().get("extra_alerts", {}).get(name, False))
+            picks.add_checkbutton(label=T("al_" + name), variable=v, command=lambda n=name: set_extra(n))
+        extra.config(menu=picks)
+        if any(is_advice(it["symbol"]) for it in items):
+            extra.pack(side="right", padx=px(4))
+        for mk in sorted({market_of(it["symbol"]) for it in items} - {"HK"}, reverse=True):  # Hong Kong is advice only
             line = tk.Frame(frame, bg=BG)
             line.pack(fill="x", padx=PAD, pady=px(1))
             tk.Label(line, text=f"{T('strategy')} {T('market_' + mk)}", bg=BG, fg=DIM, font=(UI, 8), width=13,
@@ -493,20 +592,47 @@ def run_overlay(measure=0, script=None):
             cur = prof()["strategies"].get(mk, "dad")
             menu(line, T("strat_" + cur), names, lambda k, m=mk: set_strategy(m, k)).pack(side="left", fill="x", expand=True)
 
+        add = tk.Frame(frame, bg=BG)
+        add.pack(fill="x", padx=PAD, pady=(px(4), 0))
+        tk.Button(add, text=T("add"), command=add_stock, bg="#232831", fg=FG, activebackground="#2f3641", activeforeground=FG,
+                  relief="flat", font=(UI, 8), padx=px(8), pady=0, cursor="hand2").pack(side="right", padx=(px(4), 0))
+        entry = ui["add"] = tk.Entry(add, bg="#232831", fg=DIM, insertbackground=FG, relief="flat", font=(UI, 9))
+        entry.insert(0, T("add_hint"))
+        entry.pack(side="left", fill="both", expand=True, ipady=px(2))
+
+        def typing(_):
+            if entry.get() == T("add_hint"):
+                entry.delete(0, "end")
+                entry.config(fg=FG)
+
+        entry.bind("<Button-1>", lambda e: entry.focus_force())  # a borderless window is not focused by a click
+        entry.bind("<FocusIn>", typing)
+        entry.bind("<Return>", add_stock)
+        ui["add_note"] = tk.Label(frame, text="", bg=BG, fg=DIM, font=(UI, 8), anchor="w")
+        ui["add_note"].pack(fill="x", padx=PAD)
+
+        # The list scrolls when it is taller than the screen.
+        view = ui["list"] = tk.Canvas(frame, bg=BG, highlightthickness=0, width=W - 2)
+        view.pack(fill="x")
+        rows_frame = tk.Frame(view, bg=BG)
+        view.create_window(0, 0, window=rows_frame, anchor="nw", width=W - 2)
         ui["rows"] = {}
         advice_only = all(is_advice(it["symbol"]) for it in items)
         for it in items:
-            box = tk.Frame(frame, bg=BG)
+            box = tk.Frame(rows_frame, bg=BG)
             box.pack(fill="x", padx=PAD, pady=px(2))
             top = tk.Frame(box, bg=BG)
             top.pack(fill="x")
             label = it.get("label_zh", it["label"]) if prof()["lang"] == "zh" else it["label"]
-            tk.Label(top, text=it["symbol"], bg=BG, fg=FG, font=(UI, 10, "bold")).pack(side="left")
-            tk.Label(top, text=label, bg=BG, fg=DIM, font=(UI, 8)).pack(side="left", padx=px(4))
+            gone = tk.Label(top, text="✕", bg=BG, fg="#4a515c", font=(UI, 7), cursor="hand2")
+            gone.pack(side="right", padx=(px(3), 0))
+            gone.bind("<Button-1>", lambda e, s=it["symbol"]: remove_stock(s))
             chg = tk.Label(top, text="", bg=BG, fg=DIM, font=("Consolas", 10), width=7, anchor="e")
             chg.pack(side="right")
             price = tk.Label(top, text="…", bg=BG, fg=FG, font=("Consolas", 11, "bold"), width=9, anchor="e")
             price.pack(side="right", padx=px(4))
+            tk.Label(top, text=it["symbol"], bg=BG, fg=FG, font=(UI, 10, "bold")).pack(side="left")
+            tk.Label(top, text=label, bg=BG, fg=DIM, font=(UI, 8)).pack(side="left", padx=px(4))  # last, so a long name is what gets cut
             row = ui["rows"][it["symbol"]] = {"item": it, "price": price, "chg": chg}
             if is_advice(it["symbol"]):
                 grid = tk.Frame(box, bg=BG)
@@ -554,6 +680,16 @@ def run_overlay(measure=0, script=None):
             b.pack(side="left", padx=(0, px(4)))
         tk.Label(frame, text=T("footer"), bg=BG, fg=DIM, font=(UI, 7), anchor="w").pack(fill="x", padx=PAD, pady=(0, px(4)))
         root.update_idletasks()
+        tall = rows_frame.winfo_reqheight()
+        view.config(height=1, scrollregion=(0, 0, W - 2, tall))
+        root.update_idletasks()
+        room = root.winfo_screenheight() - px(70 + 56) - frame.winfo_reqheight()  # below the title bar, above the taskbar
+        view.config(height=min(tall, max(room, px(100))))
+        root.unbind_all("<MouseWheel>")
+        if tall > room:
+            root.bind_all("<MouseWheel>", lambda e: view.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+            view.config(yscrollincrement=px(30))
+        root.update_idletasks()
         root.geometry(f"{W}x{frame.winfo_reqheight() + 2}")
         for it in items:
             refresh(it["symbol"])
@@ -561,7 +697,8 @@ def run_overlay(measure=0, script=None):
 
     build()
     if script:
-        script(root, ui, {"profile": set_profile, "lang": set_lang, "strategy": set_strategy, "log": log})
+        script(root, ui, {"profile": set_profile, "lang": set_lang, "strategy": set_strategy, "log": log,
+                          "add": add_stock, "remove": remove_stock, "extra": set_extra})
     follow()
     show_paper()
     feed.start()
