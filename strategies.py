@@ -126,7 +126,7 @@ def vwap_trend(bars):
 
 STRATEGIES = {  # display names live in i18n.py as "strat_<key>"
     "sheng":    {"fn": trend_vol_dip, "timeframe": "1d"},
-    "dad":      {"fn": None,          "timeframe": None},  # intentionally blank: never trades until rules are added
+    "dad":      {"fn": None,          "timeframe": None},  # advice only (advisor.py): never trades
     "breakout": {"fn": breakout,      "timeframe": "1d"},
     "dip":      {"fn": dip_buyer,     "timeframe": "1d"},
     "vwap":     {"fn": vwap_trend,    "timeframe": "1m"},

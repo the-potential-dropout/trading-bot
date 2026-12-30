@@ -16,12 +16,25 @@ simulated ledger.
 - **Profiles:** each person keeps their own language and their own strategy per market (US, China).
 - **English and 简体中文**, switchable from the panel.
 - Alerts: price levels you set, 5-minute moves, RSI extremes, VWAP crosses, 1-minute spikes, large day moves.
+- **Five-timeframe advisory:** KDJ and MACD crosses on the month, week, day, 60- and 30-minute charts, on one screen.
+- **After-tax P&L:** a Quebec and federal income tax estimate, per profile.
 - **Dry-run click:** shows where it *would* click in moomoo. It sends no mouse or keyboard input.
 - **Paper trading:** runs the selected strategies on live quotes with a simulated ledger. No orders are sent anywhere.
 
 ## Run it
 
-Needs Windows and Python 3.10+. No packages to install.
+**Easiest:** download [TradingBot.exe](https://github.com/the-potential-dropout/trading-bot/releases/latest/download/TradingBot.exe) and double-click it. No Python needed.
+It is not code-signed, so Windows may warn you first. `build.ps1` builds the same app from this source.
+
+From source it needs Windows and Python 3.10+. No packages to install.
+
+To install it as an app with its own icon, Start menu entry and desktop shortcut:
+
+```
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+To pin it, start it, right-click its taskbar icon and choose **Pin to taskbar**. Or run it directly:
 
 ```
 python overlay.py              # the overlay
@@ -33,6 +46,8 @@ python research.py             # the search for an edge, including what failed
 python beat_index.py           # strategy 6 on untouched history
 python losses.py               # ways to cut losses, compared
 python test_kernels.py         # correctness and speed of the streaming kernels
+python test_advisor.py --live  # advisory indicators, bars and a second data source
+python test_taxes.py           # tax estimate against the published table
 ```
 
 ## Strategies
@@ -40,11 +55,22 @@ python test_kernels.py         # correctness and speed of the streaming kernels
 | Menu entry | Rule |
 |---|---|
 | 1. Sheng's trading strat | Hold only above the 200-day average, size down when volatile, go to full size on sharp dips |
-| 2. Dad's trading strat | Blank. Never trades until rules are added in `strategies.py` |
+| 2. Dad's golden-cross advisory | Advice only, never trades. See below |
 | 3. Breakout | Buy a 55-day high, sell a 20-day low |
 | 4. Dip buyer | Buy 2-day dips in an uptrend, sell the rebound |
 | 5. VWAP trend | Intraday; follows price against VWAP |
 | 6. Index trend, up to 2x | Broad index only: hold above the 200-day average, size to 20% volatility, borrow up to 2x |
+
+### Golden-cross advisory
+
+For each stock, `advisor.py` shows KDJ(9,3,3) and MACD(12,26,9) on five charts. A chart is golden while the fast line is above
+the slow line (K over D, DIF over DEA). It alerts when all ten are golden together. It does not require all ten to *cross*
+on the same bar. The newest bar is unfinished, so a reading can flip before it closes. Prices are dividend-adjusted, and
+readings can differ slightly from moomoo's if your chart uses other settings.
+
+On 10 stocks since about 2019, new month + week + day signals were followed by +1.96% on average over 20 trading days, against
++1.59% from any day. That difference is small next to the 8.7% spread of outcomes, so treat it as information, not an edge.
+The 60- and 30-minute parts could not be tested that far back.
 
 **Costs are part of the strategy** (`costs.py`): buys fill at the ask, sells at the bid, and every order pays commission,
 platform fee and sell-side taxes, including per-order minimums. A buy is skipped when its round-trip cost is more than 10%
@@ -81,6 +107,19 @@ not statistically significant (t = 1.4 on the S&P). Dividends and foreign intere
 trailing stop lowered returns. Halving positions after a 15% account loss reduced the average worst drop from 55% to 47% but
 cost 0.9% a year. The paper engine also stops buying for the day after losing 2% of capital; that is a guard against bugs
 and bad days, and was not backtested.
+
+### Canadian tax
+
+`taxes.py` estimates Quebec plus federal tax for 2026 on paper P&L. Set it per profile in `config.json`:
+
+```
+"tax": { "treatment": "business", "other_income_cad": 60000 }
+```
+
+`business` taxes the whole gain, `capital` half of it. Frequent automated trading points to business income, but it depends on
+your facts. With `other_income_cad` null the top rate (53.31%) is used, so the estimate is a worst case. Costs are averaged
+and converted to CAD trade by trade, and the superficial loss rule is applied under `capital`. Not modelled: other credits,
+QPP and health contributions, dividends, withholding tax, registered accounts and foreign property reporting (T1135).
 
 ### Speed
 

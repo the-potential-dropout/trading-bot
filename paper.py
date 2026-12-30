@@ -4,11 +4,13 @@ Buys fill at the ask and sells at the bid, every order pays the fees and taxes i
 valued at the bid. Shanghai/Shenzhen rules are respected: lots of 100, and shares bought today cannot be sold today (T+1).
 """
 import csv
+import ctypes
 import datetime as dt
 import gc
 import json
 import os
 import queue
+import shutil
 import sys
 import threading
 import time
@@ -17,14 +19,30 @@ from costs import fees, fill_price, round_trip
 from feed import CN_TZ, YAHOO, Feed, Http, is_cn, yahoo_chart
 from kernels import daily_weight
 from strategies import STRATEGIES, market_of, worth_entering
+from taxes import new_ledgers, summary
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+PROGRAM = os.path.dirname(os.path.abspath(__file__))
+FROZEN = getattr(sys, "frozen", False)  # True inside TradingBot.exe, which unpacks to a temporary folder on each start
+HERE = os.path.join(os.environ["LOCALAPPDATA"], "Trading Bot") if FROZEN else PROGRAM  # settings and results live here
 CONFIG_PATH = os.path.join(HERE, "config.json")
 PAPER_STATE = os.path.join(HERE, "paper_state.json")
 PAPER_TRADES = os.path.join(HERE, "paper_trades.csv")
 TRADED_AS = {"^GSPC": "SPY"}  # an index cannot be bought, its fund can
 BORROW_RATE = 0.06        # assumed yearly cost of positions above 1x
 DAILY_LOSS_LIMIT = 0.02   # of total capital: past this, no new buys that day (sells always allowed)
+
+
+def first_run():
+    """Give TradingBot.exe its own settings file. On a Chinese Windows it starts in dad's profile."""
+    if not FROZEN or os.path.exists(CONFIG_PATH):
+        return
+    os.makedirs(HERE, exist_ok=True)
+    shutil.copyfile(os.path.join(PROGRAM, "config.json"), CONFIG_PATH)
+    if ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF == 0x04:  # primary language: Chinese
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            text = f.read()
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            f.write(text.replace('"active_profile": "sheng"', '"active_profile": "dad"'))
 
 
 def load_config():
@@ -147,6 +165,7 @@ def run_paper(minutes, alloc_usd=25_000.0):
     syms = [s for s in dict.fromkeys(syms) if not s.startswith("^")]
     http_ = Http(YAHOO)
     fx = {"USD": 1.0, "CNY": yahoo_chart(http_, "CNY=X")[0]["regularMarketPrice"]}
+    cad, ledgers = yahoo_chart(http_, "CAD=X")[0]["regularMarketPrice"], new_ledgers()
     feed = Feed(syms, None)
     eng = Engine(syms, feed.data, feed.is_open, fx, alloc_usd, cfg.get("fees"))
     feed.on_update = eng.on_quote
@@ -159,13 +178,24 @@ def run_paper(minutes, alloc_usd=25_000.0):
         weight, vol = daily_state(http_, sym, key if STRATEGIES[key]["timeframe"] == "1d" else None)
         eng.set_target(sym, key, weight, vol)
 
+    def tax_summary(net):
+        """Tax estimate for the active profile, or None if it has no "tax" settings. Reads what totals() just computed."""
+        settings = cfg["profiles"][cfg["active_profile"]].get("tax")
+        if not settings:
+            return None
+        rate = {s: cad / fx[p["ccy"]] for s, p in pos.items()}
+        leave = sum(p["exit_fees"] / fx[p["ccy"]] for p in pos.values())
+        proceeds = {s: (p["avg"] * p["qty"] + p["unrealized"] - p["exit_fees"]) * rate[s] for s, p in pos.items() if p["qty"]}
+        return summary(ledgers, proceeds, (net - leave) * cad, settings)
+
     def snapshot():
         gross, net = eng.totals()
         tmp = PAPER_STATE + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"started": started, "ends": ends, "updated": time.time(), "positions": pos, "trades": trades,
-                           "gross_pnl_usd": round(gross, 2), "total_pnl_usd": round(net, 2)}, f, indent=1)
+                           "gross_pnl_usd": round(gross, 2), "total_pnl_usd": round(net, 2), "usd_cad": cad,
+                           "tax": tax_summary(net)}, f, indent=1)
             os.replace(tmp, PAPER_STATE)
         except OSError:
             pass  # the overlay had it open; the next snapshot is a second away
@@ -178,6 +208,12 @@ def run_paper(minutes, alloc_usd=25_000.0):
             return
         if kind == "trade":
             trades.append(rest[0])
+            _, sym, _, side, qty, price, ccy, fee, _ = rest[0]
+            for ledger in ledgers.values():
+                if side == "BUY":
+                    ledger.buy(sym, qty, (qty * price + fee) * cad / fx[ccy])
+                else:
+                    ledger.sell(sym, qty, (qty * price - fee) * cad / fx[ccy])
             with open(PAPER_TRADES, "a", encoding="utf-8", newline="") as f:
                 csv.writer(f).writerow(rest[0])
             print("TRADE", *rest[0])
@@ -207,6 +243,7 @@ def run_paper(minutes, alloc_usd=25_000.0):
                 try:
                     cfg, cfg_time, next_target = load_config(), m, now + 600
                     eng.overrides = cfg.get("fees")
+                    cad = yahoo_chart(http_, "CAD=X")[0]["regularMarketPrice"]
                     for s in syms:
                         old = pos[s]["strategy"]
                         retarget(s)
@@ -232,6 +269,13 @@ def run_paper(minutes, alloc_usd=25_000.0):
     leave = sum(p.get("exit_fees", 0.0) / fx[p["ccy"]] for p in pos.values())
     print(f"trades: {len(trades)}   BEFORE FEES: {gross:+,.2f} USD   NET P&L: {net:+,.2f} USD"
           f"   net if everything were sold now: {net - leave:+,.2f} USD")
+    tax = tax_summary(net)
+    if tax:
+        print(f"Quebec + federal tax estimate ({tax['year']}, {'top rate, worst case' if tax['worst_case'] else 'your income'}), CAD at {cad:.4f}:")
+        for name in ("business", "capital"):
+            t = tax[name]
+            print(f"  as {name:<8} tax on closed trades {t['tax_on_closed']:,.2f}   if everything were sold now: tax {t['tax_if_sold']:,.2f},"
+                  f" P&L AFTER TAX {t['after_tax_if_sold']:+,.2f} CAD{'   <- your setting' if name == tax['treatment'] else ''}")
     for name, x in (("a simulated fill", eng.react_fill), ("a decision to hold", eng.react_hold)):
         if x:
             x = sorted(x)

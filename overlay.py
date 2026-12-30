@@ -19,13 +19,15 @@ import sys
 import threading
 import time
 
+from advisor import FRAMES, Advisor
 from analysis import analyze, evaluate_alerts
 from feed import CN_SOURCES, YAHOO, Feed, Http, is_cn, yahoo_chart
 from i18n import tr
-from paper import CONFIG_PATH, HERE, PAPER_STATE, load_config, run_paper
+from paper import CONFIG_PATH, FROZEN, HERE, PAPER_STATE, PROGRAM, first_run, load_config, run_paper
 from strategies import STRATEGIES, market_of
 
 TARGET_EXE = "moomoo.exe"
+APP_ID = "the-potential-dropout.trading-bot"  # ties the window, its taskbar button and the shortcut together
 
 
 def save_config(cfg):
@@ -44,6 +46,10 @@ kernel32.CloseHandle.argtypes = [wt.HANDLE]
 kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
 user32.IsWindow.argtypes = user32.IsIconic.argtypes = user32.IsWindowVisible.argtypes = [wt.HWND]
 user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+user32.GetParent.argtypes, user32.GetParent.restype = [wt.HWND], wt.HWND
+user32.GetWindowLongPtrW.argtypes, user32.GetWindowLongPtrW.restype = [wt.HWND, ctypes.c_int], ctypes.c_ssize_t
+user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
+user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
 _ENUM = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 
 
@@ -82,6 +88,14 @@ def find_moomoo():
     return best[0]
 
 
+def already_running():
+    """True if another panel is open. The mutex lives until this process ends."""
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateMutexW.restype = wt.HANDLE
+    k.CreateMutexW(None, False, "Local\\" + APP_ID)
+    return ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+
+
 # -------------------------------------------------------------------- UI
 
 BG, FG, DIM, UP, DOWN, AMBER = "#14171c", "#e8eaed", "#8b929c", "#2ecc71", "#ff5a5f", "#f5a623"
@@ -101,9 +115,12 @@ def run_overlay(measure=0, script=None):
         pass
     ctypes.windll.winmm.timeBeginPeriod(1)  # 1 ms timers instead of the default ~16 ms
 
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     cfg = load_config()
     rules, items = cfg["rules"], cfg["watchlist"]
     root = tk.Tk()
+    root.title("Trading Bot")
+    root.iconbitmap(default=os.path.join(PROGRAM, "icon.ico"))
     scale = root.winfo_fpixels("1i") / 96.0  # the process is DPI-aware, so pixel sizes must be scaled by hand
 
     def px(n):
@@ -121,6 +138,12 @@ def run_overlay(measure=0, script=None):
     root.attributes("-topmost", True)
     root.attributes("-alpha", 0.96)
     root.configure(bg=AMBER)
+    # A borderless window gets no taskbar button unless it asks for one.
+    root.update_idletasks()
+    frame_hwnd = user32.GetParent(root.winfo_id())
+    root.withdraw()
+    user32.SetWindowLongPtrW(frame_hwnd, -20, user32.GetWindowLongPtrW(frame_hwnd, -20) & ~0x80 | 0x40000)  # APPWINDOW, not TOOLWINDOW
+    root.deiconify()
 
     ui = {}                       # widgets of the current build; replaced when profile or language changes
     stats, log, last_fired = {}, [], {}
@@ -141,6 +164,21 @@ def run_overlay(measure=0, script=None):
                 pass  # window is closing
 
     feed = Feed([it["symbol"] for it in items], on_update)
+
+    # ---- dad's advice arrives from its own thread
+    def is_advice(sym):
+        return prof()["strategies"].get(market_of(sym), "dad") == "dad"
+
+    def on_advice(sym):
+        with alock:
+            advised.add(sym)
+        try:
+            root.event_generate("<<Advice>>", when="tail")
+        except (tk.TclError, RuntimeError):
+            pass
+
+    advised, alock, was_complete = set(), threading.Lock(), {}
+    advisor = Advisor(lambda: [it["symbol"] for it in items if is_advice(it["symbol"])], feed.is_open, on_advice)
 
     def flash(n=6):
         root.configure(bg=AMBER if n % 2 == 0 else "#ffffff")
@@ -176,7 +214,7 @@ def run_overlay(measure=0, script=None):
     def refresh(sym, received=None):
         d, row = feed.view(sym), ui["rows"][sym]
         if d["price"] is None:
-            if d["error"]:
+            if d["error"] and "cells" not in row:
                 row["info"].config(text=T("data_error", e=d["error"][:40]), fg=DOWN)
             return
         st = feed.stats(sym) or analyze(d["price"], d["prev_close"], d["bars"])
@@ -186,12 +224,14 @@ def run_overlay(measure=0, script=None):
         if received is not None:  # paint the price first; everything below can follow a moment later
             root.update_idletasks()
             painted.append((time.perf_counter() - received) * 1000)
-        draw_spark(row["spark"], [b[4] for b in d["bars"]], d["prev_close"], color)
+        if "spark" in row:
+            draw_spark(row["spark"], [b[4] for b in d["bars"]], d["prev_close"], color)
         age = time.time() - d["ts"]
         tag = T("closed") if not d["open_now"] else T("live") if age < 90 else T("delayed", m=int(age // 60))
         vw = "--" if st["vwap"] is None else T("above" if d["price"] >= st["vwap"] else "below")
-        row["info"].config(fg=DIM, text=(f"{T(st['signal'])}  RSI {fmt(st['rsi'], '.0f')}  VWAP {vw}  "
-                                         f"5m {fmt(st['mom5'], '+.2f')}%  {d['currency']}  {tag}"))
+        if "cells" not in row:
+            row["info"].config(fg=DIM, text=(f"{T(st['signal'])}  RSI {fmt(st['rsi'], '.0f')}  VWAP {vw}  "
+                                             f"5m {fmt(st['mom5'], '+.2f')}%  {d['currency']}  {tag}"))
         if d["open_now"]:
             for key, vals in evaluate_alerts(row["item"], stats.get(sym), st, rules):
                 now = time.time()
@@ -199,6 +239,53 @@ def run_overlay(measure=0, script=None):
                     last_fired[(sym, key)] = now
                     add_log(T(key, s=sym, **vals))
         stats[sym] = st
+
+    def show_advice(sym):
+        row, res = ui["rows"][sym], advisor.results.get(sym)
+        if "cells" not in row:
+            return
+        if res is None:
+            return row["info"].config(text=T("advice_wait"), fg=DIM)
+        for key, lab in row["cells"].items():
+            c = res["cells"].get(key)
+            if c is None:
+                lab.config(text="--", fg=DIM, bg=BG)
+            else:
+                fresh = c["golden"] and c["age"] <= 1
+                lab.config(text=T("golden" if c["golden"] else "dead", n=c["age"], a="↑" if c["rising"] else "↓"),
+                           fg=BG if fresh else UP if c["golden"] else DOWN, bg=UP if fresh else BG)
+        if res["error"]:
+            when = time.strftime("%H:%M", time.localtime(res["at"])) if res["at"] else None
+            return row["info"].config(fg=DOWN, text=T("advice_old", t=when) if when else T("advice_never", e=res["error"]))
+        if res["complete"]:
+            text = T("advice_all")
+        else:
+            text = T("advice_n", n=res["golden"])
+            missing = [T(f) + " " + i for f in FRAMES for i in ("KDJ", "MACD")
+                       if not (res["cells"][i, f] and res["cells"][i, f]["golden"])]
+            if len(missing) <= 3:
+                text += "  " + T("advice_missing", m=", ".join(missing))
+        tag = T("live") if feed.is_open(sym) else T("closed")
+        row["info"].config(text=f"{text}  {tag}  {time.strftime('%H:%M', time.localtime(res['at']))}",
+                           fg=AMBER if res["complete"] else FG)
+
+    def on_new_advice(_=None):
+        with alock:
+            todo = list(advised)
+            advised.clear()
+        for sym in todo:
+            show_advice(sym)
+            res = advisor.results[sym]
+            if res["error"] or not is_advice(sym):
+                continue
+            now = time.time()
+            # Alert when the tenth cross arrives. Unfinished bars can flicker, so stay quiet for half an hour after.
+            if res["complete"] and not was_complete.get(sym) and now - last_fired.get((sym, "advice"), 0) >= 1800:
+                last_fired[(sym, "advice")] = now
+                add_log(T("advice_alert", s=sym))
+            was_complete[sym] = res["complete"]
+
+    root.bind("<<Advice>>", on_new_advice)
 
     def on_quote(_=None):
         with plock:
@@ -319,6 +406,16 @@ def run_overlay(measure=0, script=None):
 
     def show_paper():
         ps, live = read_paper()
+        root.after(1000, show_paper)
+        if "paper" not in ui:
+            return
+        tax = (ps or {}).get("tax") if prof().get("tax") else None
+        if tax:
+            v = tax[tax["treatment"]]["after_tax_if_sold"]
+            how = T("tax_" + tax["treatment"]) + (", " + T("tax_worst") if tax["worst_case"] else "")
+            ui["tax"].config(text=T("tax_line", v=f"{v:+,.2f}", how=how), fg=UP if v >= 0 else DOWN)
+        else:
+            ui["tax"].config(text="")
         if ps:
             total = ps["total_pnl_usd"]
             ui["paper"].config(fg=UP if total >= 0 else DOWN, text=T(
@@ -326,12 +423,13 @@ def run_overlay(measure=0, script=None):
                 o=sum(1 for p in ps["positions"].values() if p["qty"]), state=T("running" if live else "ended")))
         else:
             ui["paper"].config(text=T("paper_none"), fg=DIM)
-        root.after(1000, show_paper)
 
     def start_paper():
         if read_paper()[1]:
             return add_log(T("paper_busy"), alert=False)
-        subprocess.Popen([sys.executable, os.path.join(HERE, "overlay.py"), "--paper", "60"], cwd=HERE,
+        cmd = [sys.executable] if FROZEN else [sys.executable, os.path.join(PROGRAM, "overlay.py")]
+        # The reset gives the exe's second copy its own unpacked files, so it survives this window closing.
+        subprocess.Popen(cmd + ["--paper", "60"], cwd=HERE, env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"},
                          creationflags=subprocess.CREATE_NO_WINDOW)
         add_log(T("paper_started"), alert=False)
 
@@ -396,6 +494,7 @@ def run_overlay(measure=0, script=None):
             menu(line, T("strat_" + cur), names, lambda k, m=mk: set_strategy(m, k)).pack(side="left", fill="x", expand=True)
 
         ui["rows"] = {}
+        advice_only = all(is_advice(it["symbol"]) for it in items)
         for it in items:
             box = tk.Frame(frame, bg=BG)
             box.pack(fill="x", padx=PAD, pady=px(2))
@@ -408,23 +507,48 @@ def run_overlay(measure=0, script=None):
             chg.pack(side="right")
             price = tk.Label(top, text="…", bg=BG, fg=FG, font=("Consolas", 11, "bold"), width=9, anchor="e")
             price.pack(side="right", padx=px(4))
-            spark = tk.Canvas(box, width=W - 2 * PAD, height=SPARK_H, bg=BG, highlightthickness=0)
-            spark.pack(fill="x")
+            row = ui["rows"][it["symbol"]] = {"item": it, "price": price, "chg": chg}
+            if is_advice(it["symbol"]):
+                grid = tk.Frame(box, bg=BG)
+                grid.pack(fill="x")
+                row["cells"] = {}
+                for r, ind in enumerate(("", "KDJ", "MACD")):
+                    tk.Label(grid, text=ind, bg=BG, fg=DIM, font=(UI, 8), anchor="w").grid(row=r, column=0, sticky="w")
+                    for c, f in enumerate(FRAMES, 1):
+                        lab = tk.Label(grid, text="--" if ind else T(f), bg=BG, fg=DIM, font=(UI, 8, "bold" if ind else "normal"))
+                        lab.grid(row=r, column=c, sticky="ew", padx=1)
+                        grid.columnconfigure(c, weight=1, uniform="frame")
+                        if ind:
+                            row["cells"][ind, f] = lab
+            else:
+                row["spark"] = tk.Canvas(box, width=W - 2 * PAD, height=SPARK_H, bg=BG, highlightthickness=0)
+                row["spark"].pack(fill="x")
             info = tk.Label(box, text="", bg=BG, fg=DIM, font=(UI, 8), anchor="w")
             info.pack(fill="x")
-            ui["rows"][it["symbol"]] = {"item": it, "price": price, "chg": chg, "spark": spark, "info": info}
+            row["info"] = info
+            show_advice(it["symbol"])
 
         tk.Frame(frame, bg="#2a2f37", height=1).pack(fill="x", padx=PAD, pady=(px(4), px(2)))
         tk.Label(frame, text=T("alerts"), bg=BG, fg=DIM, font=(UI, 7, "bold"), anchor="w").pack(fill="x", padx=PAD)
         ui["log"] = tk.Label(frame, text="\n".join(reversed(log)) or T("none_yet"), bg=BG, fg=FG if log else DIM,
                              font=(UI, 8), anchor="nw", justify="left", wraplength=W - 2 * PAD, height=5)
         ui["log"].pack(fill="x", padx=PAD)
-        ui["paper"] = tk.Label(frame, text="", bg=BG, fg=DIM, font=(UI, 8, "bold"), anchor="w")
-        ui["paper"].pack(fill="x", padx=PAD, pady=(px(4), 0))
+        ui.pop("paper", None)
+        if advice_only:  # nothing trades, so leave out the trading controls
+            tk.Label(frame, text=T("legend"), bg=BG, fg=DIM, font=(UI, 7), anchor="w", justify="left",
+                     wraplength=W - 2 * PAD).pack(fill="x", padx=PAD, pady=(px(4), 0))
+        else:
+            ui["paper"] = tk.Label(frame, text="", bg=BG, fg=DIM, font=(UI, 8, "bold"), anchor="w")
+            ui["paper"].pack(fill="x", padx=PAD, pady=(px(4), 0))
+            ui["tax"] = tk.Label(frame, text="", bg=BG, fg=DIM, font=(UI, 8), anchor="w")
+            if prof().get("tax"):
+                ui["tax"].pack(fill="x", padx=PAD)
         btns = tk.Frame(frame, bg=BG)
         btns.pack(fill="x", padx=PAD, pady=(px(4), px(2)))
         for key, cmd in (("paper_start", start_paper), ("test_alert", lambda: add_log(T("test_text"))),
                          ("set_target", pick_target), ("dry_click", dry_click)):
+            if advice_only and key != "test_alert":
+                continue
             b = ui[key] = tk.Button(btns, text=T(key), command=cmd, bg="#232831", fg=FG, activebackground="#2f3641",
                                     activeforeground=FG, relief="flat", font=(UI, 8), padx=px(5), pady=px(2), cursor="hand2")
             b.pack(side="left", padx=(0, px(4)))
@@ -433,6 +557,7 @@ def run_overlay(measure=0, script=None):
         root.geometry(f"{W}x{frame.winfo_reqheight() + 2}")
         for it in items:
             refresh(it["symbol"])
+        advisor.wake.set()
 
     build()
     if script:
@@ -440,10 +565,11 @@ def run_overlay(measure=0, script=None):
     follow()
     show_paper()
     feed.start()
+    advisor.start()
     if measure:
         root.after(measure * 1000, root.destroy)
     root.mainloop()
-    feed.stop = True
+    feed.stop = advisor.stop = True
     return list(painted)
 
 
@@ -509,11 +635,16 @@ def latency():
 if __name__ == "__main__":
     if sys.stdout:
         sys.stdout.reconfigure(encoding="utf-8")
+    first_run()
     if "--selftest" in sys.argv:
         selftest()
     elif "--latency" in sys.argv:
         latency()
     elif "--paper" in sys.argv:
         run_paper(float(sys.argv[sys.argv.index("--paper") + 1]))
+    elif already_running():
+        moomoo = find_moomoo()  # the panel hides with moomoo, so bringing moomoo back shows both
+        if moomoo and user32.IsIconic(moomoo):
+            user32.ShowWindow(moomoo, 9)
     else:
         run_overlay()

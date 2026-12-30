@@ -39,9 +39,27 @@
   </div>
 
   <p>
-    <a class="btn" href="https://github.com/the-potential-dropout/trading-bot/archive/refs/heads/main.zip">Download (.zip)</a>
+    <a class="btn" href="https://github.com/the-potential-dropout/trading-bot/releases/latest/download/TradingBot.exe">Download for Windows · 下载 Windows 版</a>
     <a class="btn alt" href="https://github.com/the-potential-dropout/trading-bot">Source on GitHub</a>
   </p>
+
+  <h2 lang="zh-CN">安装方法（简体中文）</h2>
+  <ol lang="zh-CN">
+    <li>点击上方绿色按钮，下载 <code>TradingBot.exe</code>。无需安装其他软件。</li>
+    <li>双击打开。如果 Windows 显示“Windows 已保护你的电脑”，这是因为本程序没有购买数字签名。确认文件来自本页面后，点击“更多信息”，再点“仍要运行”。</li>
+    <li>在“Profile / 用户”中选择 <strong>Dad / 爸爸</strong>，界面会变成中文，并显示月线、周线、日线、60分、30分的 KDJ 与 MACD 金叉。</li>
+    <li>先打开 moomoo，悬浮窗会自动贴在 moomoo 窗口上。想固定到任务栏，请右键点击任务栏上的绿色箭头图标，选择“固定到任务栏”。</li>
+  </ol>
+  <p lang="zh-CN">本程序只提供参考信息，不会下单，也不需要您的 moomoo 账号或密码。</p>
+
+  <h2>Install</h2>
+  <ol>
+    <li>Download <code>TradingBot.exe</code> with the green button. Nothing else is needed.</li>
+    <li>Double-click it. Windows may say "Windows protected your PC" because the file has no paid code signature. If you got it from this page and trust it, choose <strong>More info</strong>, then <strong>Run anyway</strong>.</li>
+    <li>Pick a profile at the top of the panel. <strong>Dad / 爸爸</strong> is the Chinese advisory screen.</li>
+  </ol>
+  <p>It never asks for a moomoo login and places no orders. Settings are kept in <code>%LOCALAPPDATA%\Trading Bot</code>. To remove it, delete that folder and the exe.
+  Each <a href="https://github.com/the-potential-dropout/trading-bot/releases/latest">release</a> lists the file's SHA-256 checksum.</p>
 
   <h2>What it does</h2>
   <ul>
@@ -51,6 +69,8 @@
     <li>Profiles: each person keeps their own language (English or 简体中文) and their own strategy per market.</li>
     <li>Alerts on price levels, fast moves, RSI extremes, VWAP crosses and spikes.</li>
     <li>Dry-run click: shows where it would click in moomoo. It sends no mouse or keyboard input.</li>
+    <li>Advisory screen: KDJ and MACD golden crosses on the month, week, day, 60- and 30-minute charts. Information only.</li>
+    <li>Estimated Quebec and federal tax on paper P&amp;L. An estimate, not tax advice.</li>
     <li>Paper trading: runs the selected strategies on a simulated ledger, with fees, taxes and the bid/ask spread. It places no orders anywhere.</li>
   </ul>
 
@@ -59,7 +79,7 @@
   against 10.3% for buy and hold, with a smaller worst drop (37% against 56%). A separate search over 30 variants
   found no repeatable edge. The code for both tests is in the repository.</p>
 
-  <h2>Run it</h2>
+  <h2>Run from source</h2>
   <p>Needs Windows and Python 3.10 or newer. There are no packages to install.</p>
 <pre>python overlay.py              # the overlay
 python overlay.py --selftest   # print quotes and analysis

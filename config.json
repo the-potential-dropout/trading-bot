@@ -1,7 +1,8 @@
 {
   "active_profile": "sheng",
   "profiles": {
-    "sheng": { "label": "Sheng", "lang": "en", "strategies": { "US": "sheng", "CN": "sheng" } },
+    "sheng": { "label": "Sheng", "lang": "en", "strategies": { "US": "sheng", "CN": "sheng" },
+               "tax": { "treatment": "business", "other_income_cad": null } },
     "dad":   { "label": "Dad / 爸爸", "lang": "zh", "strategies": { "US": "dad", "CN": "dad" } }
   },
   "watchlist": [
